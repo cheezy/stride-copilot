@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [2.46.0] - 2026-12-03
 
 ### Added — continuous mode (port of stride 1.90.0, W3005)
 
