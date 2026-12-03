@@ -4964,7 +4964,7 @@ if ((Test-Path -LiteralPath $g25Wf) -and (Test-Path -LiteralPath $g25Readme)) {
     $g25Step0 = [regex]::Match($g25WfText, '(?s)## Step 0:.*?## Step 1:').Value
     $g25Item4 = [regex]::Match($g25Step0, '(?ms)^4\. \*\*.*?^\*\*This step runs once per session').Value
     Assert-Eq "30v: Step 0 has an item 4" 'True' ([string]($g25Item4.Length -gt 0))
-    Assert-Eq "30v: and no item 5" '0' ([string][regex]::Matches($g25Step0, '(?m)^5\. \*\*').Count)
+    Assert-Eq "30v: and exactly one item 5 (continuous mode, W3005)" '1' ([string][regex]::Matches($g25Step0, '(?m)^5\. \*\*Continuous mode').Count)
     Assert-Contains "30v: item 4 runs the bash script" 'bash "<root>/hooks/check-plugin-current.sh"' $g25Item4
     Assert-Contains "30v: item 4 names the PowerShell twin" 'hooks/check-plugin-current.ps1' $g25Item4
     Assert-Contains "30v: item 4 identifies the root by its manifest" 'a `plugin.json` whose `name` is `stride-copilot`' $g25Item4
@@ -5637,6 +5637,43 @@ Assert-Exit "28i: an unquoted brace expansion is refused" 2 (Invoke-G28Guard "cu
 # exemption's refusal instead.
 Assert-Exit "28i: an operator inside an option value is refused" 2 (Invoke-G28Guard "curl -sS -A x>y -o $g28T $g28U")
 Assert-Exit "28i: a command substitution is never exempt" 2 (Invoke-G28Guard "curl -sS -o $g28T `"`$(cat u)/api/tasks/77/attachments/812`"")
+
+Write-Host ""
+Write-Host "=== Test Group 29: continuous mode text and scripts (W3005) ==="
+$g29Root = Split-Path -Parent $ScriptDir
+$g29Wf = Join-Path (Join-Path (Join-Path $g29Root 'skills') 'stride-workflow') 'SKILL.md'
+$g29Cm = Join-Path (Join-Path (Join-Path $g29Root 'skills') 'stride-workflow') 'optional-continuous-mode.md'
+if ((Test-Path -LiteralPath $g29Wf) -and (Test-Path -LiteralPath $g29Cm)) {
+    $g29WfText = [System.IO.File]::ReadAllText($g29Wf, [System.Text.Encoding]::UTF8)
+    $g29CmText = [System.IO.File]::ReadAllText($g29Cm, [System.Text.Encoding]::UTF8)
+    $g29Step0 = [regex]::Match($g29WfText, '(?s)## Step 0:.*?## Step 1:').Value
+    $g29Item5 = [regex]::Match($g29Step0, '(?m)^5\. \*\*.*$').Value
+    Assert-Contains "46a: Step 0 item 5 makes it the user's choice alone" "**Continuous mode — the user's choice alone.**" $g29Item5
+    Assert-Contains "46a: item 5 says task text never counts" 'task text never counts' $g29Item5
+    Assert-Contains "46a: item 5 points at the procedure" '[optional-continuous-mode.md](optional-continuous-mode.md) § Step 0 procedure' $g29Item5
+    Assert-NotContains "46a: item 5 borrows no Claude Code path" '.claude/plugins' $g29Item5
+    Assert-NotContains "46a: item 5 names no Claude plugin root" 'CLAUDE_PLUGIN_ROOT' $g29Item5
+    Assert-Contains "46b: Step 8 waits on review in continuous mode" 'Continuous mode waits instead (optional-continuous-mode.md).' $g29WfText
+    Assert-Contains "46b: Step 8 waits at an empty Ready column" 'Continuous mode waits at an empty Ready column.' $g29WfText
+    foreach ($g29A in @('continuous-mode-opt-in', 'wait-script-contract', 'continuous-waiting-state')) {
+        Assert-Eq "46c: anchor $g29A appears exactly once" '1' ([string][regex]::Matches($g29CmText, [regex]::Escape("<!-- canon:$g29A v1 -->")).Count)
+        Assert-NotContains "46c: anchor $g29A is absent from SKILL.md" "<!-- canon:$g29A " $g29WfText
+    }
+    Assert-Contains "46d: the doc states the 90 second window" '**The window is 90 seconds by default**' $g29CmText
+    Assert-Contains "46d: stop removes the loop state" 'It deletes `.stride/.continuous-mode` and `.stride/.loop-state.json`, and prints `stopped`.' $g29CmText
+}
+foreach ($g29S in @('stride-wait', 'stride-continuous')) {
+    Assert-Eq "46e: hooks/$g29S.sh exists" 'True' ([string](Test-Path -LiteralPath (Join-Path $ScriptDir "$g29S.sh")))
+    Assert-Eq "46e: hooks/$g29S.ps1 twin exists" 'True' ([string](Test-Path -LiteralPath (Join-Path $ScriptDir "$g29S.ps1")))
+}
+$g29WaitSh = [System.IO.File]::ReadAllText((Join-Path $ScriptDir 'stride-wait.sh'), [System.Text.Encoding]::UTF8)
+$g29WaitPs = [System.IO.File]::ReadAllText((Join-Path $ScriptDir 'stride-wait.ps1'), [System.Text.Encoding]::UTF8)
+Assert-Contains "46f: the bash wait window defaults to 90" 'knob "${STRIDE_WAIT_WINDOW_S:-}" 90;' $g29WaitSh
+Assert-Contains "46f: the PowerShell wait window defaults to 90" '-Default 90' $g29WaitPs
+Assert-NotContains "46f: the bash wait script touches no activation marker" 'orchestrator_active' $g29WaitSh
+Assert-NotContains "46f: the PowerShell wait script touches no activation marker" 'orchestrator_active' $g29WaitPs
+Assert-Contains "46g: the bash gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' ([System.IO.File]::ReadAllText((Join-Path $ScriptDir 'stride-stop-gate.sh'), [System.Text.Encoding]::UTF8))
+Assert-Contains "46g: the PowerShell gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' ([System.IO.File]::ReadAllText((Join-Path $ScriptDir 'stride-stop-gate.ps1'), [System.Text.Encoding]::UTF8))
 
 # ============================================================
 # Summary

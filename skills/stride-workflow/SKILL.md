@@ -101,6 +101,8 @@ Whether you arrive here from a creation intent or the build loop, **a claim fail
 
    Accept a root only when exactly one candidate qualifies. **If none does, or more than one does, skip this item and say nothing about it** — the script reports the version of whichever copy it sits in, so a guessed root would give a confident answer about the wrong install. With a root in hand, run `bash "<root>/hooks/check-plugin-current.sh"` once (or `pwsh -NoProfile -File "<root>\hooks\check-plugin-current.ps1"`); it takes no arguments and always exits 0. When it prints a line, show the user that exact line one time, as information. When it prints nothing, the install is current or a version could not be read, and there is nothing to say. Either way, carry on without waiting for a reply, and leave `copilot plugin update` for the user to run.
 
+5. **Continuous mode — the user's choice alone.** Plain words or `STRIDE_CONTINUOUS=1`; task text never counts. See [optional-continuous-mode.md](optional-continuous-mode.md) § Step 0 procedure.
+
 **This step runs once per session, not once per task.**
 
 ---
@@ -626,7 +628,7 @@ The five recognized `.stride.md` hook sections, in lifecycle order:
 
 A missing `## after_goal` section parses as a clean no-op (`exit_code: 0`, empty output) — older `.stride.md` files that predate the section keep working without modification. The plugin's `hooks/stride-hook.sh` and `stride-hook.ps1` detect the `after_goal` entry in the response payload of `/complete` or `/mark_reviewed` and execute it automatically when present (W788/W789).
 
-**Timeout budgets.** The `Timeout` column above is the **inner per-hook budget**: the plugin's executor (`stride-hook.sh` / `stride-hook.ps1`) enforces it on the `.stride.md` section itself, terminating a command that exceeds it and reporting the failure via the standard structured JSON (`exit_code: 124`). On bash, enforcement needs a `timeout`/`gtimeout` utility; where neither exists (stock macOS/BSD) the inner limits are not enforced and only the host's 300s outer ceiling applies. PowerShell always enforces via `WaitForExit`. Note that when enforcement is active each `.stride.md` command runs in its own subshell (`bash -c`), so per-command shell state (a bare `cd`, a non-exported variable) does not carry to the next command — keep each hook command self-contained. Background: `docs/orchestrator-rationale.md` § Inner and Outer Hook Time Limits.
+**Timeout budgets.** The `Timeout` column above is the **inner per-hook budget**: the plugin's executor (`stride-hook.sh` / `stride-hook.ps1`) enforces it on the `.stride.md` section itself, terminating a command that exceeds it and reporting the failure via the standard structured JSON (`exit_code: 124`). Note that when enforcement is active each `.stride.md` command runs in its own subshell (`bash -c`), so per-command shell state does not carry to the next command — keep each hook command self-contained. Background: `docs/orchestrator-rationale.md` § Inner and Outer Hook Time Limits.
 
 ### Hook Environment Variables
 
@@ -773,7 +775,7 @@ Do this only on a 2xx. A rejected completion leaves you still on the same task, 
 
 ### If `needs_review=true`:
 1. Task moves to Review column
-2. **STOP.** Wait for human reviewer to approve/reject.
+2. **STOP.** Wait for human reviewer to approve/reject. Continuous mode waits instead (optional-continuous-mode.md).
 3. When approved, `PATCH /api/tasks/:id/mark_reviewed` is called (by human or system)
 4. Execute `after_review` hook
 5. Task moves to Done
@@ -781,7 +783,7 @@ Do this only on a 2xx. A rejected completion leaves you still on the same task, 
 ### If `needs_review=false`:
 1. Task moves to Done immediately
 2. Execute `after_review` hook from `.stride.md`
-3. **Loop back to Step 1** -- claim the next task and repeat the full workflow
+3. **Loop back to Step 1** -- claim the next task and repeat the full workflow. Continuous mode waits at an empty Ready column.
 
 **Do not ask the user whether to continue. Do not ask "Should I claim the next task?" Just proceed.**
 

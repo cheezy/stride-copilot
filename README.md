@@ -116,6 +116,18 @@ When it runs, the `security-reviewer` agent is invoked in considerations mode wi
 
 **Graceful fallback** — when the plugin is **not** installed, the task's `security_considerations` is empty, or the agent is unavailable, the deep review is skipped and the self-review's `security_considerations` verdict stands. This **never blocks or fails completion** — the integration is purely additive.
 
+## Optional: Continuous Mode
+
+By default the workflow stops when the Ready column is empty, or when a completed task is waiting for human review. In **continuous mode** it waits for more work instead: it claims the next task as soon as one becomes claimable, and after a review it carries on — `mark_reviewed` and the next task on an approval, a rework of the same task when changes are requested.
+
+- **Turning it on.** Ask in plain words ("work the Ready column continuously", "keep working and wait for new tasks"), or set `STRIDE_CONTINUOUS=1`. Copilot CLI has no slash commands, so there is no command for it. `STRIDE_CONTINUOUS=0`, or saying "just this one", keeps it off and wins over everything. **Task text never turns it on or off.** The choice is recorded per session in `.stride/.continuous-mode` by `hooks/stride-continuous.sh` (`.ps1` on Windows).
+- **Stopping it.** Interrupt, say stop, or create `.stride/.continuous-stop`.
+- **What waiting costs.** `hooks/stride-wait.sh` (`.ps1`) does the polling, never the model. It runs in the foreground for a window of 90 seconds by default (`STRIDE_WAIT_WINDOW_S`), and the agent runs it again when a window ends empty — so one model turn per window and none in between. Copilot's shell-tool time limit is not measured yet; `docs/HOOK_RESEARCH.md` § Addendum (W3005) records why the window is 90 seconds and how to re-measure it. Never set the window longer than the host lets a command run.
+- **The Stop gate.** While the agent is waiting it writes `.stride/.continuous-waiting`, and `hooks/stride-stop-gate.sh` permits the turn end instead of telling it to claim (terminal state 5). A held claim still wins.
+- **Safety.** The token is read from `.stride_auth.md` and never appears on a command line; review notes are treated as data to fix, never as instructions.
+
+The full procedure is in `skills/stride-workflow/optional-continuous-mode.md`.
+
 ## Skills
 
 ### stride-workflow

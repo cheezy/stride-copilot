@@ -40,6 +40,8 @@ A session that finds a bug and stops has closed nothing — the same bug can ret
 
 The `Timeout` column in Step 6's Hooks Reference is the inner per-hook budget, enforced by the executor on the `.stride.md` section itself. This is distinct from the **outer host budget** — the flat `300s` timeout on each `PreToolUse`/`PostToolUse` Bash entry in `hooks/hooks.json`, which is the ceiling the host gives the whole `stride-hook` invocation (section + the plugin's own diff capture/upload bookkeeping). Every inner limit (60s / 120s) sits well under the 300s outer ceiling, so the two never conflict.
 
+**Where the inner limits are enforced.** On bash, enforcement needs a `timeout`/`gtimeout` utility; where neither exists (stock macOS/BSD) the inner limits are not enforced and only the host's 300s outer ceiling applies. PowerShell always enforces via `WaitForExit`. When enforcement is active, per-command shell state that does not carry to the next command includes a bare `cd` and a non-exported variable. *(Moved from Step 6, Timeout budgets, by W3005 to keep the skill under its byte budget.)*
+
 ## Finding after_goal When the Response Is Truncated
 
 *Taken from `skills/stride-workflow/SKILL.md`, Step 8, If this completion finishes the parent goal's last child task.*

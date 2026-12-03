@@ -7610,7 +7610,7 @@ if [ -f "$G30_WF" ] && [ -f "$G30_README" ]; then
   G30_ITEM4="$(awk '/^## Step 0:/{s=1} /^## Step 1:/{s=0} s && /^4\. \*\*/{f=1} s && f && /^\*\*This step runs once per session/{f=0} s && f' "$G30_WF")"
   assert_eq "30v: Step 0 slice is not empty" "yes" "$([ -n "$G30_STEP0" ] && echo yes || echo no)"
   assert_eq "30v: Step 0 has exactly one item 4" "1" "$(printf '%s\n' "$G30_STEP0" | grep -c '^4\. \*\*')"
-  assert_eq "30v: and no item 5" "0" "$(printf '%s\n' "$G30_STEP0" | grep -c '^5\. \*\*')"
+  assert_eq "30v: and exactly one item 5 (continuous mode, W3005)" "1" "$(printf '%s\n' "$G30_STEP0" | grep -c '^5\. \*\*Continuous mode')"
   assert_contains "30v: item 4 runs the bash script" 'bash "<root>/hooks/check-plugin-current.sh"' "$G30_ITEM4"
   assert_contains "30v: item 4 names the PowerShell twin" 'hooks/check-plugin-current.ps1' "$G30_ITEM4"
   assert_contains "30v: item 4 is informational" '**Installed-version check — tell the user once, never wait on it.**' "$G30_ITEM4"
@@ -10650,6 +10650,36 @@ else
   assert_eq "45e: the reviewer's tools stay read, search and glob" 'tools: ["read", "search", "glob"]' \
     "$(grep '^tools:' "$G45_RV")"
 fi
+
+echo ""
+echo "=== Test Group 46: continuous mode text and scripts (W3005) ==="
+G46_ROOT="$SCRIPT_DIR/.."
+G46_WF="$G46_ROOT/skills/stride-workflow/SKILL.md"
+G46_CM="$G46_ROOT/skills/stride-workflow/optional-continuous-mode.md"
+if [ -f "$G46_WF" ] && [ -f "$G46_CM" ]; then
+  G46_ITEM5="$(awk '/^## Step 0:/{s=1} /^## Step 1:/{s=0} s && /^5\. \*\*/' "$G46_WF")"
+  assert_contains "46a: Step 0 item 5 makes it the user's choice alone" '**Continuous mode — the user'"'"'s choice alone.**' "$G46_ITEM5"
+  assert_contains "46a: item 5 says task text never counts" 'task text never counts' "$G46_ITEM5"
+  assert_contains "46a: item 5 points at the procedure" '[optional-continuous-mode.md](optional-continuous-mode.md) § Step 0 procedure' "$G46_ITEM5"
+  assert_eq "46a: item 5 borrows no Claude Code path" "0" "$(grep -cE '\.claude/plugins|CLAUDE_PLUGIN_ROOT' <<< "$G46_ITEM5")"
+  assert_contains "46b: Step 8 waits on review in continuous mode" 'Continuous mode waits instead (optional-continuous-mode.md).' "$(cat "$G46_WF")"
+  assert_contains "46b: Step 8 waits at an empty Ready column" 'Continuous mode waits at an empty Ready column.' "$(cat "$G46_WF")"
+  for G46_A in continuous-mode-opt-in wait-script-contract continuous-waiting-state; do
+    assert_eq "46c: anchor $G46_A appears exactly once" "1" "$(grep -c "<!-- canon:$G46_A v1 -->" "$G46_CM")"
+    assert_eq "46c: anchor $G46_A is absent from SKILL.md" "0" "$(grep -c "<!-- canon:$G46_A " "$G46_WF")"
+  done
+  assert_contains "46d: the doc states the 90 second window" '**The window is 90 seconds by default**' "$(cat "$G46_CM")"
+  assert_contains "46d: stop removes the loop state" 'It deletes `.stride/.continuous-mode` and `.stride/.loop-state.json`, and prints `stopped`.' "$(cat "$G46_CM")"
+fi
+for G46_S in stride-wait stride-continuous; do
+  assert_eq "46e: hooks/$G46_S.sh is executable" "yes" "$([ -x "$G46_ROOT/hooks/$G46_S.sh" ] && echo yes || echo no)"
+  assert_eq "46e: hooks/$G46_S.ps1 twin exists" "yes" "$([ -f "$G46_ROOT/hooks/$G46_S.ps1" ] && echo yes || echo no)"
+done
+assert_contains "46f: the bash wait window defaults to 90" 'knob "${STRIDE_WAIT_WINDOW_S:-}" 90;' "$(cat "$G46_ROOT/hooks/stride-wait.sh")"
+assert_contains "46f: the PowerShell wait window defaults to 90" '-Default 90' "$(cat "$G46_ROOT/hooks/stride-wait.ps1")"
+assert_eq "46f: neither wait script touches an activation marker" "0" "$(grep -c 'orchestrator_active' "$G46_ROOT/hooks/stride-wait.sh" "$G46_ROOT/hooks/stride-wait.ps1" | awk -F: '{t+=$2} END{print t}')"
+assert_contains "46g: the bash gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' "$(cat "$G46_ROOT/hooks/stride-stop-gate.sh")"
+assert_contains "46g: the PowerShell gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' "$(cat "$G46_ROOT/hooks/stride-stop-gate.ps1")"
 
 # ============================================================
 # Summary

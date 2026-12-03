@@ -4,6 +4,53 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added — continuous mode (port of stride 1.90.0, W3005)
+
+The workflow can now keep working instead of stopping when the Ready column is
+empty or a completed task is waiting for human review.
+
+- **Opt-in.** Only the user turns it on: plain words or `STRIDE_CONTINUOUS=1`.
+  `STRIDE_CONTINUOUS=0` or the user's no wins, and task text never changes the
+  mode. `hooks/stride-continuous.sh` and `.ps1` keep the session-scoped
+  `.stride/.continuous-mode` file that the skill and the Stop gate both read.
+- **Waiting without model turns.** `hooks/stride-wait.sh` and `.ps1` poll for a
+  claimable task (`ready`) or a review decision (`review`) and print one line
+  per exit, byte for byte as stride's do. The token reaches curl on stdin, never
+  in argv. On Copilot the wait runs in the foreground and is re-run after each
+  `no task yet` / `no decision yet`; the window default is 90 seconds (stride's
+  is 540) because Copilot's shell-tool time limit is not measured yet
+  (`docs/HOOK_RESEARCH.md` § Addendum (W3005)).
+- **Stop gate, terminal state 5.** `hooks/stride-stop-gate.sh` and `.ps1`
+  permit a turn end while this session's `.stride/.continuous-waiting` record
+  is valid and no claim is held, instead of telling the agent to claim.
+- **Workflow.** New `skills/stride-workflow/optional-continuous-mode.md`
+  (Step 0, the wait loop, approval, rework, errors, the waiting record), with
+  the `continuous-mode-opt-in`, `wait-script-contract` and
+  `continuous-waiting-state` canon anchors; Step 0 item 5, Step 8 and the
+  quick reference point to it.
+  To keep `SKILL.md` under its Group 33 byte budget, Step 6's note on where
+  the inner hook limits are enforced moved to `docs/orchestrator-rationale.md`
+  § Inner and Outer Hook Time Limits.
+- **Tests.** New `hooks/test-stride-wait.*`, `hooks/test-stride-continuous.*`
+  and `hooks/test-stride-stop-gate.sh`, listed in `RELEASE.md`.
+
+### Fixed
+
+- `hooks/stride-stop-gate.ps1` read `claim_expires_at` only as a string, but
+  PowerShell 7's `ConvertFrom-Json` turns an ISO-8601 value into a
+  `[DateTime]`, so the held-claim refusal permitted every held claim on pwsh 7
+  while the bash half blocked. A `[DateTime]` is now rendered back to the same
+  UTC text (stride had the same fix).
+
+### Not carried from stride 1.90.0
+
+- The `/stride:work-continuously` command: Copilot CLI has no slash commands.
+- Background wake-up: none is recorded for Copilot's shell tool.
+- The halt record on stop: this port's gate reads no terminal-state records,
+  so `stop` removes `.stride/.loop-state.json` instead.
+- Dispatcher-mode rework and the activation-marker refresh: this port has
+  neither a dispatcher nor an activation marker.
+
 ## [2.45.0] - 2026-11-09
 
 ### Added — task attachments are downloaded on claim and handed to the workflow (port of stride W2522/W2523, G491)

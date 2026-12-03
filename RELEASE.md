@@ -58,6 +58,11 @@ would have caught it.
    ```bash
    bash hooks/test-stride-hook.sh
    pwsh -File hooks/test-stride-hook.ps1
+   bash hooks/test-stride-wait.sh
+   pwsh -File hooks/test-stride-wait.ps1
+   bash hooks/test-stride-continuous.sh
+   pwsh -File hooks/test-stride-continuous.ps1
+   bash hooks/test-stride-stop-gate.sh
    ```
 
    and the fleet drift check from the `stride` repository
