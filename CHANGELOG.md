@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.48.0] - 2026-12-06
+
+### Changed
+
+- **A task that needs no review sends no diff** (W2994, a port of stride W2993). The claim now caches the server's `needs_review` as `TASK_NEEDS_REVIEW` in `.stride-env-cache`: `true`/`false` when the claim response carries a JSON boolean, else an empty value. Both twins always write the line after every task-text line, so a flag line a newline in the title smuggles into the PowerShell cache is overridden by the loader's last-write-wins. When it is `false` (or `0`, in any case), `hooks/stride-hook.sh` and `.ps1` capture nothing, write no `.stride-changed-files.json` (and remove one an earlier attempt left), make no `PUT /changed_files` and write no upload-state record, in `after_doing` and in the `before_review` self-heal alike. The bash finalize now resolves the task id before the capture so the gate can run first. The flag counts only when the cached `TASK_ID` is the task being completed, so a flag a nested or stale claim left for another task still uploads; surrounding blanks and single quotes are stripped from the ends only, the same in both twins. An absent or empty flag is not `false`: an older server never sends it, so the hook uploads as before and the server's discard rule decides. Unlike stride, this port has no owned-set or head-ref attribution records, so the skip writes nothing at all; and it has no server hook-env override, so the claim's cached flag is the only source: both twins clear any `TASK_NEEDS_REVIEW` inherited from the parent process before loading the cache, so a cache with no flag line still uploads.
+- **The snapshot file is deleted after a successful upload** (W2994, a port of stride W2993). After a 2xx `PUT` both upload helpers remove `.stride-changed-files.json`, so no copy of the diff stays in the working tree; after a failure (`000` or any non-2xx) the file is kept for the `before_review` retry. Because the PowerShell twin never rebuilds the snapshot, its post-commands refresh now has nothing to re-send after a successful early upload (PowerShell test 9d expects one `PUT`, not two). Bash tests 12c, 20b, 20g and 20h and PowerShell test 8a now read the snapshot from the recorded `PUT` body or from bytes read before the upload. Bash Group 47 and PowerShell Group 30 (assertions labelled 47a-47j, as in its bash mirror) cover the gate, the claim's cached flag and the cleanup. `skills/stride-completing-tasks/SKILL.md` and the README state when a diff is sent.
+
 ## [2.47.0] - 2026-12-03
 
 ### Changed

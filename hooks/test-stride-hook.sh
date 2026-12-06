@@ -1903,6 +1903,17 @@ CURLSTUB
     awk '/^BODY:$/{flag=1; body=""; next} /^ARGS:/{flag=0} flag && /^$/{flag=0} flag{body = body $0 ORS} END{printf "%s", body}' "$1"
   }
 
+  # (W2994) Decode the snapshot the LAST recorded PUT sent. A 2xx upload now
+  # deletes .stride-changed-files.json, so a test that used to read the file
+  # after a successful PUT reads what went over the wire instead. Prints the
+  # decoded JSON array ('' when there is no body or it does not decode).
+  put_snapshot_json() {
+    local _data
+    _data=$(extract_body "$1" | jq -r '.changed_files.data // empty' 2>/dev/null)
+    [ -n "$_data" ] || return 0
+    printf '%s' "$_data" | base64 -d 2>/dev/null || printf '%s' "$_data" | base64 -D 2>/dev/null || true
+  }
+
   # Shared fixture: a git repo with one tracked change since BASE.
   setup_put_repo() {
     local dir="$1"
@@ -2683,8 +2694,9 @@ else
     echo -e "  ${RED}FAIL${RESET}: 12c: no retry PUT was made for missing state"
     FAIL=$((FAIL + 1))
   fi
-  if jq -e 'type == "array" and length == 1 and .[0].path == "tracked.txt"' \
-    "$SH_DIR_C/.stride-changed-files.json" > /dev/null 2>&1; then
+  # (W2994) The 2xx retry deletes the snapshot file, so read what it sent.
+  if put_snapshot_json "$SH_FIXTURE_C" | jq -e 'type == "array" and length == 1 and .[0].path == "tracked.txt"' \
+    > /dev/null 2>&1; then
     echo -e "  ${GREEN}PASS${RESET}: 12c: retry re-captured the snapshot against TASK_BASE_REF"
     PASS=$((PASS + 1))
   else
@@ -3889,7 +3901,8 @@ STRIDE
     D142_COMPLETE='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/142/complete -H \"Authorization: Bearer tok\""}}'
     echo "$D142_COMPLETE" | CLAUDE_PROJECT_DIR="$PWD" PATH="$D142_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
-  D142_PATHS=$(jq -r '.[].path' "$D142_ROOT/cloneA/.stride-changed-files.json" 2>/dev/null)
+  # (W2994) The 2xx upload deletes the snapshot file, so read what it sent.
+  D142_PATHS=$(put_snapshot_json "$D142_FIXTURE" | jq -r '.[].path' 2>/dev/null)
   assert_contains "20b: snapshot contains the task's own file" "task.txt" "$D142_PATHS"
   if echo "$D142_PATHS" | grep -qx "w1678.txt"; then
     echo -e "  ${RED}FAIL${RESET}: 20b: the other clone's pulled file leaked into the snapshot"
@@ -4099,7 +4112,8 @@ STRIDE
     echo "$D142_PUSH_COMPLETE" | CLAUDE_PROJECT_DIR="$PWD" PATH="$D142_PUSH_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
   D142_PUSH_BASE=$(cat "$D142_PUSH/work/base.ref")
-  D142_PUSH_PATHS=$(jq -r '.[].path' "$D142_PUSH/work/.stride-changed-files.json" 2>/dev/null)
+  # (W2994) The 2xx upload deletes the snapshot file, so read what it sent.
+  D142_PUSH_PATHS=$(put_snapshot_json "$D142_PUSH_FIXTURE" | jq -r '.[].path' 2>/dev/null)
   assert_contains "20g: push-in-after_doing keeps the task's file in the snapshot" \
     "tracked.txt" "$D142_PUSH_PATHS"
   assert_contains "20g: the resolved base is persisted for the self-heal" \
@@ -4151,7 +4165,8 @@ STRIDE
     D142_PRE_COMPLETE='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/56/complete -H \"Authorization: Bearer tok\""}}'
     echo "$D142_PRE_COMPLETE" | CLAUDE_PROJECT_DIR="$PWD" PATH="$D142_PRE_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
-  D142_PRE_PATHS=$(jq -r '.[].path' "$D142_PRE/work/.stride-changed-files.json" 2>/dev/null)
+  # (W2994) The 2xx upload deletes the snapshot file, so read what it sent.
+  D142_PRE_PATHS=$(put_snapshot_json "$D142_PRE_FIXTURE" | jq -r '.[].path' 2>/dev/null)
   assert_contains "20h: pre-pushed task work stays in the snapshot (trusted base not re-judged)" \
     "tracked.txt" "$D142_PRE_PATHS"
   rm -rf "$D142_PRE" "$D142_PRE_STUB"
@@ -10680,6 +10695,155 @@ assert_contains "46f: the PowerShell wait window defaults to 90" '-Default 90' "
 assert_eq "46f: neither wait script touches an activation marker" "0" "$(grep -c 'orchestrator_active' "$G46_ROOT/hooks/stride-wait.sh" "$G46_ROOT/hooks/stride-wait.ps1" | awk -F: '{t+=$2} END{print t}')"
 assert_contains "46g: the bash gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' "$(cat "$G46_ROOT/hooks/stride-stop-gate.sh")"
 assert_contains "46g: the PowerShell gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' "$(cat "$G46_ROOT/hooks/stride-stop-gate.ps1")"
+
+# ============================================================
+# Test Group 47: no diff for a no-review task; snapshot removed after a 2xx
+# (W2994, a port of stride W2993)
+# ============================================================
+# TASK_NEEDS_REVIEW comes only from the env cache the claim response wrote. A
+# "false" (or "0") flag for the task being completed sends no diff from either
+# after_doing or the before_review self-heal; "true" or an absent flag uploads
+# exactly as before; a 2xx deletes the local snapshot and any other outcome
+# keeps it. Reuses the Group 9 helpers make_curl_stub, setup_put_repo,
+# extract_body and put_snapshot_json.
+echo ""
+echo "=== Test Group 47: review-only diff upload (W2994) ==="
+
+if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
+  echo "  SKIP: jq or git missing — Group 47 requires both (reuses Group 9 helpers)"
+else
+  G47_COMPLETE='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""}}'
+  G47_REVIEW='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""},"tool_response":{"stdout":"{\"data\":{\"id\":42},\"hooks\":[{\"name\":\"before_review\"}]}"}}'
+
+  # g47_run <dir> <stub-dir> <phase> <json> <cache-extra-lines>: build the
+  # Group 9 repo, append the given lines to its env cache, seed a stale
+  # snapshot (so a removal is observable), and run one hook phase.
+  g47_run() {
+    (
+      setup_put_repo "$1" || exit 1
+      printf '%b' "$5" >> .stride-env-cache
+      echo '[{"path":"stale.txt"}]' > .stride-changed-files.json
+      echo "$4" | CLAUDE_PROJECT_DIR="$PWD" PATH="$2:$PATH" bash "$HOOK_SCRIPT" "$3" > /dev/null 2>&1
+    )
+  }
+  g47_calls() { if [ -f "$1" ]; then grep -c '^ARGS:' "$1"; else echo 0; fi; }
+  g47_exists() { [ -e "$1" ] && echo yes || echo no; }
+
+  # 47a: after_doing with TASK_NEEDS_REVIEW=false for this task sends nothing.
+  G47A=$(mktemp -d); G47A_STUB=$(mktemp -d)
+  make_curl_stub "$G47A_STUB" "$G47A/curl-call.txt" 0 200
+  g47_run "$G47A" "$G47A_STUB" pre "$G47_COMPLETE" "TASK_NEEDS_REVIEW='false'\n"
+  assert_eq "47a: hook test: no upload when TASK_NEEDS_REVIEW=false (after_doing)" "0" "$(g47_calls "$G47A/curl-call.txt")"
+  assert_eq "47a: no snapshot is left in the tree (the stale one is removed)" "no" "$(g47_exists "$G47A/.stride-changed-files.json")"
+  assert_eq "47a: no upload-state record is written" "no" "$(g47_exists "$G47A/.stride-diff-upload-state")"
+  rm -rf "$G47A" "$G47A_STUB"
+
+  # 47b: the before_review self-heal does not send the diff either, even with
+  # no state file on record (which would otherwise read as a failed upload).
+  G47B=$(mktemp -d); G47B_STUB=$(mktemp -d)
+  make_curl_stub "$G47B_STUB" "$G47B/curl-call.txt" 0 200
+  g47_run "$G47B" "$G47B_STUB" post "$G47_REVIEW" "TASK_NEEDS_REVIEW='false'\n"
+  assert_eq "47b: hook test: no upload when TASK_NEEDS_REVIEW=false (self-heal)" "0" "$(g47_calls "$G47B/curl-call.txt")"
+  assert_eq "47b: the self-heal writes no upload-state record" "no" "$(g47_exists "$G47B/.stride-diff-upload-state")"
+  rm -rf "$G47B" "$G47B_STUB"
+
+  # 47c: TASK_NEEDS_REVIEW=true uploads unchanged, and the 2xx removes the
+  # snapshot. The wire body is the same base64 envelope as before.
+  G47C=$(mktemp -d); G47C_STUB=$(mktemp -d)
+  make_curl_stub "$G47C_STUB" "$G47C/curl-call.txt" 0 200
+  g47_run "$G47C" "$G47C_STUB" pre "$G47_COMPLETE" "TASK_NEEDS_REVIEW='true'\n"
+  assert_eq "47c: hook test: upload when true (two PUTs, as before)" "2" "$(g47_calls "$G47C/curl-call.txt")"
+  assert_contains "47c: the PUT targets this task's changed_files route" \
+    "https://stride.example.com/api/tasks/42/changed_files" "$(cat "$G47C/curl-call.txt" 2>/dev/null)"
+  assert_eq "47c: upload payload unchanged (base64 envelope)" "true" \
+    "$(extract_body "$G47C/curl-call.txt" | jq -r '.changed_files.encoding == "base64" and (.changed_files.data | type) == "string"' 2>/dev/null)"
+  assert_eq "47c: the uploaded snapshot holds the task's change" "tracked.txt" \
+    "$(put_snapshot_json "$G47C/curl-call.txt" | jq -r '.[0].path' 2>/dev/null)"
+  assert_eq "47c: hook test: snapshot deleted after success" "no" "$(g47_exists "$G47C/.stride-changed-files.json")"
+  assert_contains "47c: the 2xx is recorded" "http_code=200" "$(cat "$G47C/.stride-diff-upload-state" 2>/dev/null)"
+  rm -rf "$G47C" "$G47C_STUB"
+
+  # 47d: an ABSENT flag uploads (an older server never sends it).
+  G47D=$(mktemp -d); G47D_STUB=$(mktemp -d)
+  make_curl_stub "$G47D_STUB" "$G47D/curl-call.txt" 0 200
+  g47_run "$G47D" "$G47D_STUB" pre "$G47_COMPLETE" ""
+  assert_eq "47d: hook test: upload when the flag is absent" "2" "$(g47_calls "$G47D/curl-call.txt")"
+  assert_eq "47d: absent flag: snapshot deleted after the 2xx" "no" "$(g47_exists "$G47D/.stride-changed-files.json")"
+  rm -rf "$G47D" "$G47D_STUB"
+
+  # 47e: an EMPTY flag (what the claim writes when the server omits it) uploads.
+  G47E=$(mktemp -d); G47E_STUB=$(mktemp -d)
+  make_curl_stub "$G47E_STUB" "$G47E/curl-call.txt" 0 200
+  g47_run "$G47E" "$G47E_STUB" post "$G47_REVIEW" "TASK_NEEDS_REVIEW=''\n"
+  assert_eq "47e: an empty flag still lets the self-heal upload" "1" "$(g47_calls "$G47E/curl-call.txt")"
+  rm -rf "$G47E" "$G47E_STUB"
+
+  # 47f: a failed upload keeps the snapshot for the retry.
+  G47F=$(mktemp -d); G47F_STUB=$(mktemp -d)
+  make_curl_stub "$G47F_STUB" "$G47F/curl-call.txt" 0 500
+  g47_run "$G47F" "$G47F_STUB" pre "$G47_COMPLETE" "TASK_NEEDS_REVIEW='true'\n"
+  assert_eq "47f: hook test: snapshot kept after failure" "yes" "$(g47_exists "$G47F/.stride-changed-files.json")"
+  assert_contains "47f: the failure is recorded for the self-heal" "http_code=500" "$(cat "$G47F/.stride-diff-upload-state" 2>/dev/null)"
+  rm -rf "$G47F" "$G47F_STUB"
+
+  # 47g: a "false" cached for ANOTHER task (a nested or stale claim) never
+  # silences this one's upload.
+  G47G=$(mktemp -d); G47G_STUB=$(mktemp -d)
+  make_curl_stub "$G47G_STUB" "$G47G/curl-call.txt" 0 200
+  (
+    setup_put_repo "$G47G" || exit 1
+    printf "TASK_ID='41'\nTASK_NEEDS_REVIEW='false'\nTASK_BASE_REF='%s'\n" "$PUT_BASE" > .stride-env-cache
+    echo "$G47_COMPLETE" | CLAUDE_PROJECT_DIR="$PWD" PATH="$G47G_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
+  )
+  assert_eq "47g: another task's false flag does not skip this upload" "2" "$(g47_calls "$G47G/curl-call.txt")"
+  assert_contains "47g: the upload goes to the /complete task" \
+    "https://stride.example.com/api/tasks/42/changed_files" "$(cat "$G47G/curl-call.txt" 2>/dev/null)"
+  rm -rf "$G47G" "$G47G_STUB"
+
+  # 47h: the gate's normalisation, matching stride's task_skips_diff_upload.
+  G47H_OUT=$(
+    # shellcheck disable=SC1090
+    source "$HOOK_SCRIPT" 2>/dev/null || true
+    TASK_ID=42
+    for G47_V in "false" "FALSE" " 'false' " "0" "False" "true" "" "fa lse" "no" "1" "f'alse"; do
+      if TASK_NEEDS_REVIEW="$G47_V" task_skips_diff_upload 42; then r=skip; else r=upload; fi
+      printf '[%s]=%s;' "$G47_V" "$r"
+    done
+    if TASK_NEEDS_REVIEW=false task_skips_diff_upload ""; then printf 'notarget=skip;'; else printf 'notarget=upload;'; fi
+    if TASK_ID='' TASK_NEEDS_REVIEW=false task_skips_diff_upload 42; then printf 'noid=skip;'; else printf 'noid=upload;'; fi
+  )
+  assert_eq "47h: the gate normalises ends and case and skips only false/0" \
+    "[false]=skip;[FALSE]=skip;[ 'false' ]=skip;[0]=skip;[False]=skip;[true]=upload;[]=upload;[fa lse]=upload;[no]=upload;[1]=upload;[f'alse]=upload;notarget=upload;noid=upload;" \
+    "$G47H_OUT"
+
+  # 47j: a TASK_NEEDS_REVIEW=false inherited from the parent process, with no
+  # flag line in the cache, never silences the upload: the flag comes only from
+  # the claim response.
+  G47J=$(mktemp -d); G47J_STUB=$(mktemp -d)
+  make_curl_stub "$G47J_STUB" "$G47J/curl-call.txt" 0 200
+  ( export TASK_NEEDS_REVIEW=false TASK_ID=42; g47_run "$G47J" "$G47J_STUB" pre "$G47_COMPLETE" "" )
+  assert_eq "47j: an inherited false flag does not skip the upload" "2" "$(g47_calls "$G47J/curl-call.txt")"
+  rm -rf "$G47J" "$G47J_STUB"
+
+  # 47i: the claim writes TASK_NEEDS_REVIEW from the claim response only, as a
+  # literal true/false, and empty when the server omits it.
+  for G47_CASE in "false:'false'" "true:'true'" "absent:''"; do
+    G47_NR="${G47_CASE%%:*}"; G47_WANT="${G47_CASE#*:}"
+    case "$G47_NR" in
+      absent) G47_FIELD="" ;;
+      *) G47_FIELD=",\\\"needs_review\\\":$G47_NR" ;;
+    esac
+    G47I=$(mktemp -d)
+    G47I_CLAIM='{"tool_input":{"command":"curl -X POST https://stride.example.com/api/tasks/claim"},"tool_response":{"stdout":"{\"data\":{\"id\":42,\"identifier\":\"W42\",\"title\":\"T\",\"status\":\"in_progress\",\"complexity\":\"small\",\"priority\":\"low\"'"$G47_FIELD"'}}","stderr":"","interrupted":false}}'
+    (
+      setup_put_repo "$G47I" || exit 1
+      echo "$G47I_CLAIM" | CLAUDE_PROJECT_DIR="$PWD" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+    )
+    assert_contains "47i: claim with needs_review $G47_NR caches TASK_NEEDS_REVIEW=$G47_WANT" \
+      "TASK_NEEDS_REVIEW=$G47_WANT" "$(cat "$G47I/.stride-env-cache" 2>/dev/null)"
+    rm -rf "$G47I"
+  done
+fi
 
 # ============================================================
 # Summary

@@ -934,7 +934,31 @@ as synthesized new-file unified patches (diffed against `/dev/null`);
 untracked binaries use the binary placeholder. The plugin applies the
 contract's truncation and binary conventions and writes the JSON array to
 `$CLAUDE_PROJECT_DIR/.stride-changed-files.json`. The snapshot is per-project,
-refreshed at the end of every `after_doing`, and cleaned up on `after_review`.
+refreshed at the end of every `after_doing`, deleted after a successful (2xx)
+upload, kept after a failed one for the `before_review` retry, and still
+swept at claim and on `after_review`.
+
+**When no diff is sent (v2.48.0+, W2994, a port of stride W2993).** A task
+that needs no review sends no diff at all. When `TASK_NEEDS_REVIEW` is `false`
+(or `0`, in any case) the hook captures nothing, writes no
+`.stride-changed-files.json` (and removes one an earlier attempt left), makes
+no `PUT /api/tasks/:id/changed_files`, and writes no upload-state record — in
+`after_doing` and in the `before_review` self-heal alike. The flag is read only
+from `.stride-env-cache`, where the claim writes it from the server's claim
+response (`needs_review`, as `true`/`false`); never from task text. It is
+honoured only when the cached `TASK_ID` is the task being completed, so a flag
+a nested or stale claim left for another task never silences this one's
+upload. An **absent** or empty flag is not `false`: an older server never
+sends it, so the hook uploads as before and the server's own discard rule
+decides.
+
+**The snapshot is removed after a successful upload (v2.48.0+, W2994).** Once
+the hook's `PUT` returns 2xx the server holds the diff, so the hook deletes
+`.stride-changed-files.json` rather than leaving a copy of the diff in the
+working tree. After a failure (a non-2xx, or `000` on a transport failure) the
+file is kept for the `before_review` retry. The `PUT` is the server's only
+writer of `changed_files`, so after a successful upload the inline read below
+finds no file and falls back to `[]`, which changes nothing on the task.
 
 **Working-tree semantic (v1.15.0+).** The snapshot reflects the agent's full
 working state at completion time, regardless of commit state. An agent that

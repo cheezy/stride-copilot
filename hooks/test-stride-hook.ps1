@@ -849,6 +849,10 @@ Set-Content -Path (Join-Path $putSuccessProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"unified patch body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $putSuccessProj '.stride-env-cache') `
     -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+# (W2994) A 2xx now deletes the snapshot, so the round-trip check below
+# compares against the bytes read BEFORE the upload.
+$putSuccessSnapB64 = [System.Convert]::ToBase64String(
+    [System.IO.File]::ReadAllBytes((Join-Path $putSuccessProj '.stride-changed-files.json')))
 
 $putPort = 18879
 $putFixture = Join-Path $TmpDir 'put-fixture.json'
@@ -924,8 +928,7 @@ try {
 
             # D61: round-trip — encoding the snapshot bytes the same way the hook
             # does reproduces the envelope's data field.
-            $expectedData = [System.Convert]::ToBase64String(
-                [System.IO.File]::ReadAllBytes((Join-Path $putSuccessProj '.stride-changed-files.json')))
+            $expectedData = $putSuccessSnapB64
             if ($parsedBody.changed_files.data -eq $expectedData) {
                 Write-Host "  PASS: 8a: encoded data round-trips to the snapshot file content" -ForegroundColor Green
                 $script:PASS++
@@ -1292,8 +1295,10 @@ if ($stateC -and $stateC.Contains('task_id=99') -and $stateC.Contains('http_code
 }
 
 # 9d: state file records the real HTTP code, carries no credentials, and
-# after_doing PUTs exactly twice (early + refresh) — mirrors 12a/12b and the
-# bash 9a two-PUT assertion.
+# after_doing PUTs exactly ONCE. (W2994) The early PUT's 2xx deletes the
+# snapshot, and this port's ps1 never rebuilds it, so the post-commands refresh
+# has nothing to send: it would only have re-sent the same bytes. (The bash
+# twin re-captures, so its 9a still sees two PUTs.)
 $shProjD = New-SelfHealProject -Name 'sh-state-2xx' -StrideMd @'
 ## after_doing
 ```bash
@@ -1303,7 +1308,7 @@ echo "ran"
 $shPortD = 18890
 $shFixtureD = Join-Path $TmpDir 'sh-fixture-d.jsonl'
 if (Test-Path $shFixtureD) { Remove-Item -Force $shFixtureD }
-$shJobD = Start-PutListener -Port $shPortD -Fixture $shFixtureD -Count 2
+$shJobD = Start-PutListener -Port $shPortD -Fixture $shFixtureD -Count 1
 try {
     $null = Wait-ForListener -Port $shPortD
     $shJsonD = @{ tool_input = @{ command = "curl -X PATCH http://localhost:$shPortD/api/tasks/99/complete -H `"Authorization: Bearer tok`"" } } | ConvertTo-Json -Compress
@@ -1313,7 +1318,7 @@ try {
     Remove-Job $shJobD -Force -ErrorAction SilentlyContinue
     $putCount = 0
     if (Test-Path $shFixtureD) { $putCount = @(Get-Content $shFixtureD).Count }
-    Assert-Eq "9d: early upload + refresh make exactly two PUT calls" "2" "$putCount"
+    Assert-Eq "9d: the early upload's 2xx leaves the refresh nothing to send (one PUT)" "1" "$putCount"
     $stateD = Get-Content -Raw -Path (Join-Path $shProjD '.stride-diff-upload-state') -ErrorAction SilentlyContinue
     Assert-Contains "9d: state records the task id" "task_id=99" $stateD
     Assert-Contains "9d: state records the 2xx outcome" "http_code=200" $stateD
@@ -5674,6 +5679,178 @@ Assert-NotContains "46f: the bash wait script touches no activation marker" 'orc
 Assert-NotContains "46f: the PowerShell wait script touches no activation marker" 'orchestrator_active' $g29WaitPs
 Assert-Contains "46g: the bash gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' ([System.IO.File]::ReadAllText((Join-Path $ScriptDir 'stride-stop-gate.sh'), [System.Text.Encoding]::UTF8))
 Assert-Contains "46g: the PowerShell gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' ([System.IO.File]::ReadAllText((Join-Path $ScriptDir 'stride-stop-gate.ps1'), [System.Text.Encoding]::UTF8))
+
+# ============================================================
+# Test Group 30: no diff for a no-review task; snapshot removed after a 2xx
+# (W2994, a port of stride W2993)
+# ============================================================
+# Mirror of the bash suite's Group 47. TASK_NEEDS_REVIEW comes only from the
+# env cache the claim response wrote. A "false" (or "0") flag for the task
+# being completed sends no diff from either Invoke-FinalizeAfterDoing or the
+# before_review self-heal; "true" or an absent flag uploads as before; a 2xx
+# deletes the local snapshot and any other outcome keeps it.
+Write-Host ""
+Write-Host "=== Test Group 30: review-only diff upload (W2994) ==="
+
+$g30Md = @'
+## after_doing
+```bash
+echo "ran"
+```
+
+## before_review
+```bash
+echo "review"
+```
+'@
+function New-G30Project {
+    param([string]$Name, [string]$Cache)
+    $dir = Join-Path $TmpDir $Name
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    Set-Content -Path (Join-Path $dir '.stride.md') -Value $g30Md -Encoding UTF8
+    Set-Content -Path (Join-Path $dir '.stride-changed-files.json') `
+        -Value '[{"path":"foo.txt","diff":"unified patch body"}]' -Encoding UTF8
+    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value $Cache -Encoding UTF8
+    return $dir
+}
+$g30Snap = '.stride-changed-files.json'
+$g30State = '.stride-diff-upload-state'
+
+# 47a: after_doing with TASK_NEEDS_REVIEW=false sends nothing. The URL is
+# unreachable, so any attempted PUT would still write a 000 state record.
+$g30A = New-G30Project -Name 'g30-false-after-doing' -Cache "TASK_ID=99`nTASK_NEEDS_REVIEW=false`nTASK_BASE_REF=abc"
+$r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g30A
+Assert-Exit "47a: after_doing exits 0" 0 $r.ExitCode
+Assert-Eq "47a: hook test: no upload when TASK_NEEDS_REVIEW=false (no state record)" $false (Test-Path (Join-Path $g30A $g30State))
+Assert-Eq "47a: the snapshot on disk is removed" $false (Test-Path (Join-Path $g30A $g30Snap))
+
+# 47b: the before_review self-heal does not send it either, with no state on
+# record (which would otherwise read as a failed upload).
+$g30B = New-G30Project -Name 'g30-false-self-heal' -Cache "TASK_ID=99`nTASK_NEEDS_REVIEW='false'`nTASK_BASE_REF=abc"
+$r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'post' -ProjectDir $g30B
+Assert-Exit "47b: before_review exits 0" 0 $r.ExitCode
+Assert-Eq "47b: hook test: no upload when TASK_NEEDS_REVIEW=false (self-heal)" $false (Test-Path (Join-Path $g30B $g30State))
+
+# 47c/47d: TASK_NEEDS_REVIEW=true and an ABSENT flag both upload; the 2xx removes
+# the snapshot and the wire body is the same base64 envelope as before.
+$g30Port = 18960
+foreach ($g30Case in @(@{ Label = 'true'; Cache = "TASK_ID=99`nTASK_NEEDS_REVIEW=true`nTASK_BASE_REF=abc" },
+                       @{ Label = 'absent'; Cache = "TASK_ID=99`nTASK_BASE_REF=abc" })) {
+    $g30Port++
+    $g30Lbl = if ($g30Case.Label -eq 'true') { 'c' } else { 'd' }
+    $g30C = New-G30Project -Name "g30-upload-$($g30Case.Label)" -Cache $g30Case.Cache
+    $g30Expected = [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes((Join-Path $g30C $g30Snap)))
+    $g30Fixture = Join-Path $TmpDir "g30-fixture-$($g30Case.Label).json"
+    $g30Job = Start-PutListener -Port $g30Port -Fixture $g30Fixture -Count 1
+    try {
+        $null = Wait-ForListener -Port $g30Port
+        $g30Json = @{ tool_input = @{ command = "curl -X PATCH http://localhost:$g30Port/api/tasks/99/complete -H `"Authorization: Bearer tok`"" } } | ConvertTo-Json -Compress
+        $r = Invoke-HookScript -InputJson $g30Json -Phase 'pre' -ProjectDir $g30C
+        Wait-Job $g30Job -Timeout 8 | Out-Null
+    } finally {
+        Stop-Job $g30Job -ErrorAction SilentlyContinue
+        Remove-Job $g30Job -Force -ErrorAction SilentlyContinue
+    }
+    $g30Rec = $null
+    if (Test-Path $g30Fixture) { $g30Rec = Get-Content -Path $g30Fixture | Select-Object -First 1 | ConvertFrom-Json }
+    Assert-Eq "47$($g30Lbl): hook test: upload when $($g30Case.Label) (PUT arrives)" "PUT" $(if ($g30Rec) { $g30Rec.Method } else { '' })
+    $g30Body = if ($g30Rec) { $g30Rec.Body | ConvertFrom-Json } else { $null }
+    Assert-Eq "47$($g30Lbl): upload payload unchanged when $($g30Case.Label) (base64 of the snapshot)" $g30Expected $(if ($g30Body) { $g30Body.changed_files.data } else { '' })
+    Assert-Eq "47$($g30Lbl): hook test: snapshot deleted after success ($($g30Case.Label))" $false (Test-Path (Join-Path $g30C $g30Snap))
+    $g30St = Get-Content -Raw -Path (Join-Path $g30C $g30State) -ErrorAction SilentlyContinue
+    Assert-Contains "47$($g30Lbl): the 2xx is recorded ($($g30Case.Label))" "http_code=200" $g30St
+}
+
+# 47f: a failed upload (unreachable, 000) keeps the snapshot for the retry.
+$g30D = New-G30Project -Name 'g30-failure' -Cache "TASK_ID=99`nTASK_NEEDS_REVIEW=true`nTASK_BASE_REF=abc"
+$r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g30D
+Assert-Eq "47f: hook test: snapshot kept after failure" $true (Test-Path (Join-Path $g30D $g30Snap))
+Assert-Contains "47f: the failure is recorded for the self-heal" "http_code=000" (Get-Content -Raw -Path (Join-Path $g30D $g30State) -ErrorAction SilentlyContinue)
+
+# 47g: a "false" cached for ANOTHER task never silences this one's upload.
+$g30E = New-G30Project -Name 'g30-other-task' -Cache "TASK_ID=41`nTASK_NEEDS_REVIEW=false`nTASK_BASE_REF=abc"
+$r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g30E
+Assert-Contains "47g: another task's false flag does not skip this upload" "task_id=99" (Get-Content -Raw -Path (Join-Path $g30E $g30State) -ErrorAction SilentlyContinue)
+Assert-Eq "47g: and the snapshot is kept for the retry" $true (Test-Path (Join-Path $g30E $g30Snap))
+
+# 47h: the gate's normalisation, matching the bash twin (and stride).
+$g30Src = Get-Content -Raw -Path $HookScript
+$g30Ast = [System.Management.Automation.Language.Parser]::ParseInput($g30Src, [ref]$null, [ref]$null)
+$g30Fn = $g30Ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TaskSkipsDiffUpload' }, $true)
+if (-not $g30Fn) {
+    Write-Host "  FAIL: 47h: Test-TaskSkipsDiffUpload not found in the hook" -ForegroundColor Red
+    $script:FAIL++
+} else {
+    . ([scriptblock]::Create($g30Fn.Extent.Text))
+    $g30SavedId = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process')
+    $g30SavedNr = [System.Environment]::GetEnvironmentVariable('TASK_NEEDS_REVIEW', 'Process')
+    try {
+        [System.Environment]::SetEnvironmentVariable('TASK_ID', '42', 'Process')
+        $g30Out = ''
+        foreach ($g30V in @('false', 'FALSE', " 'false' ", '0', 'False', 'true', '', 'fa lse', 'no', '1', "f'alse")) {
+            [System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', $g30V, 'Process')
+            $g30Out += "[$g30V]=$(if (Test-TaskSkipsDiffUpload -TaskId '42') { 'skip' } else { 'upload' });"
+        }
+        [System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', 'false', 'Process')
+        $g30Out += "notarget=$(if (Test-TaskSkipsDiffUpload -TaskId '') { 'skip' } else { 'upload' });"
+        [System.Environment]::SetEnvironmentVariable('TASK_ID', "'42'", 'Process')
+        $g30Out += "quotedid=$(if (Test-TaskSkipsDiffUpload -TaskId '42') { 'skip' } else { 'upload' });"
+        [System.Environment]::SetEnvironmentVariable('TASK_ID', $null, 'Process')
+        $g30Out += "noid=$(if (Test-TaskSkipsDiffUpload -TaskId '42') { 'skip' } else { 'upload' });"
+    } finally {
+        [System.Environment]::SetEnvironmentVariable('TASK_ID', $g30SavedId, 'Process')
+        [System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', $g30SavedNr, 'Process')
+    }
+    Assert-Eq "47h: the gate normalises ends and case and skips only false/0" `
+        "[false]=skip;[FALSE]=skip;[ 'false' ]=skip;[0]=skip;[False]=skip;[true]=upload;[]=upload;[fa lse]=upload;[no]=upload;[1]=upload;[f'alse]=upload;notarget=upload;quotedid=skip;noid=upload;" `
+        $g30Out
+}
+
+# 47j: a TASK_NEEDS_REVIEW=false inherited from the parent process, with no
+# flag line in the cache, never silences the upload (unreachable URL, so the
+# attempted PUT writes a 000 state record for task 99).
+$g30J = New-G30Project -Name 'g30-inherited' -Cache "TASK_BASE_REF=abc"
+$g30SavedId = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process')
+$g30SavedNr = [System.Environment]::GetEnvironmentVariable('TASK_NEEDS_REVIEW', 'Process')
+try {
+    [System.Environment]::SetEnvironmentVariable('TASK_ID', '99', 'Process')
+    [System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', 'false', 'Process')
+    $r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g30J
+} finally {
+    [System.Environment]::SetEnvironmentVariable('TASK_ID', $g30SavedId, 'Process')
+    [System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', $g30SavedNr, 'Process')
+}
+Assert-Contains "47j: an inherited false flag does not skip the upload" "task_id=99" (Get-Content -Raw -Path (Join-Path $g30J $g30State) -ErrorAction SilentlyContinue)
+
+# 47i: the claim caches TASK_NEEDS_REVIEW from the claim response only, as a
+# lower-case true/false, always after every task-text line, and with an empty
+# value when the server omits it -- so a flag line smuggled in through a newline
+# in the title ('forged') is overridden by the loader's last-write-wins.
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    Write-Host "  SKIP: git not available — 47i requires it" -ForegroundColor Yellow
+} else {
+    foreach ($g30Nr in @('false', 'true', 'absent', 'forged')) {
+        $g30Repo = New-GitRepo -Name "g30-claim-$g30Nr"
+        $g30Field = if ($g30Nr -in @('absent', 'forged')) { '' } else { ",`"needs_review`":$g30Nr" }
+        $g30Title = if ($g30Nr -eq 'forged') { 'T\nTASK_NEEDS_REVIEW=false' } else { 'T' }
+        $g30Claim = @{
+            tool_input = @{ command = 'curl -X POST https://stride.example.com/api/tasks/claim' }
+            tool_response = @{ stdout = "{`"data`":{`"id`":42,`"identifier`":`"W42`",`"title`":`"$g30Title`",`"status`":`"in_progress`",`"complexity`":`"small`",`"priority`":`"low`"$g30Field}}"; stderr = ''; interrupted = $false }
+        } | ConvertTo-Json -Compress
+        $r = Invoke-HookScript -InputJson $g30Claim -Phase 'post' -ProjectDir $g30Repo
+        $g30Cache = Get-Content -Raw -Path (Join-Path $g30Repo '.stride-env-cache') -ErrorAction SilentlyContinue
+        $g30Last = Get-Content -Path (Join-Path $g30Repo '.stride-env-cache') -ErrorAction SilentlyContinue | Where-Object { $_ -match '^TASK_NEEDS_REVIEW=' } | Select-Object -Last 1
+        if ($g30Nr -eq 'absent') {
+            Assert-Eq "47i: claim without needs_review writes an empty TASK_NEEDS_REVIEW, the last flag line" 'TASK_NEEDS_REVIEW=' $g30Last
+        } elseif ($g30Nr -eq 'forged') {
+            Assert-Contains "47i: a newline in the title does add its own line (the pre-existing gap)" 'TASK_NEEDS_REVIEW=false' $g30Cache
+            Assert-Eq "47i: but the claim's own empty flag line comes last, so the forged false never reaches the gate" 'TASK_NEEDS_REVIEW=' $g30Last
+        } else {
+            Assert-Eq "47i: the claim's flag is the last flag line ($g30Nr)" "TASK_NEEDS_REVIEW=$g30Nr" $g30Last
+            Assert-Contains "47i: claim with needs_review $g30Nr caches TASK_NEEDS_REVIEW=$g30Nr" "TASK_NEEDS_REVIEW=$g30Nr" $g30Cache
+        }
+    }
+}
 
 # ============================================================
 # Summary

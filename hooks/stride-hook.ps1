@@ -1752,6 +1752,19 @@ if ($HookName -eq 'before_doing') {
                     "TASK_COMPLEXITY=$($taskJson.complexity)"
                     "TASK_PRIORITY=$($taskJson.priority)"
                 )
+                # (W2994) The server's needs_review flag, read from this claim
+                # response and nowhere else, as "true"/"false". Only a JSON
+                # boolean is written: an older server that omits it gets an
+                # empty value, which the diff gate reads as "upload"
+                # (Test-TaskSkipsDiffUpload), as in the bash twin. The line is
+                # ALWAYS written, after every task-text line: the loader is
+                # last-write-wins, so a flag line smuggled into an earlier value
+                # (a newline in the title) is never the one the gate reads. Read through
+                # PSObject.Properties because StrictMode makes a missing
+                # property an error.
+                $nrProp = $taskJson.PSObject.Properties['needs_review']
+                $nrValue = if ($nrProp -and $nrProp.Value -is [bool]) { "$($nrProp.Value)".ToLowerInvariant() } else { '' }
+                $cacheLines += "TASK_NEEDS_REVIEW=$nrValue"
                 # Identity lines ONLY — overwriting the whole cache here also
                 # strips any inherited TASK_BASE_REF / TASK_DIRTY_BASELINE /
                 # TASK_BASE_REF_TRUSTED from a previous task window.
@@ -1820,6 +1833,11 @@ if ($HookName -eq 'before_doing') {
     } catch { }
 }
 
+# (W2994) TASK_NEEDS_REVIEW is read only from the env cache the claim response
+# wrote, never inherited from the parent process: clear any inherited value
+# first, so a cache with no flag line (or no cache at all) means "upload".
+[System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', $null, 'Process')
+
 # Load cached env vars if available (all hooks benefit from this)
 if (Test-Path $EnvCache) {
     Get-Content $EnvCache -Encoding UTF8 | ForEach-Object {
@@ -1869,13 +1887,43 @@ function Resolve-StrideApiToken {
     return $token
 }
 
+# (W2994, a port of stride W2993) Should this completion send no diff at all?
+# True only when the server said the task needs no review: TASK_NEEDS_REVIEW is
+# "false" (or "0", in any case) in the env cache the claim response wrote. An
+# ABSENT or empty flag is NOT false: an older server never sends it, and
+# treating that as "skip" would guess, so it uploads and the server's own
+# discard rule decides. The flag is read only from that environment, never from
+# task text. Mirror of stride-hook.sh's task_skips_diff_upload.
+#
+# -TaskId is the task being completed (the /complete URL's id). The cache holds
+# ONE last-write-wins TASK_NEEDS_REVIEW, written beside TASK_ID by the same
+# claim, so after a nested claim or a stale one (D127) the flag may be another
+# task's. The skip is honoured only when the cache's TASK_ID is that task;
+# otherwise this returns $false ("upload"), the safe default.
+function Test-TaskSkipsDiffUpload {
+    param([string]$TaskId)
+    $v = [System.Environment]::GetEnvironmentVariable('TASK_NEEDS_REVIEW', 'Process')
+    if (-not $v) { return $false }
+    $cacheTask = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process')
+    # A cache written by the bash twin quotes the id (TASK_ID='42'), and the
+    # PowerShell loader keeps the quotes: strip the same end set before comparing.
+    if ($cacheTask) { $cacheTask = $cacheTask.Trim([char[]]@(' ', "`t", "`n", "`r", "`v", "`f", "'")) }
+    if (-not $TaskId -or $cacheTask -ne $TaskId) { return $false }
+    # Blanks and single quotes are stripped from both ends only, never from the
+    # middle - the same set the bash twin strips ([[:space:]] plus '). The bash
+    # twin's cache writes the value in single quotes. -eq is case-insensitive.
+    $v = $v.Trim([char[]]@(' ', "`t", "`n", "`r", "`v", "`f", "'"))
+    return ($v -eq 'false' -or $v -eq '0')
+}
+
 # PUT the on-disk snapshot to /api/tasks/<id>/changed_files as the
 # transport-encoded envelope {"changed_files":{"encoding":"base64",
 # "data":"<b64>"}} so an edge request filter does not misread a unified code
 # diff as an attack and drop the upload (D61). The raw file bytes are encoded
 # directly so the wire body carries no recognizable source text. Returns the
 # HTTP status code as a string ('000' on transport failure), warns on stderr
-# for non-2xx, and never throws. Mirror of stride-hook.sh's
+# for non-2xx, and never throws. (W2994) Deletes the snapshot file after a 2xx
+# and keeps it otherwise. Mirror of stride-hook.sh's
 # upload_changed_files_snapshot (W1094) — shared by Invoke-FinalizeAfterDoing
 # and the before_review self-heal. Kept PowerShell 5.1-compatible: rather than
 # -SkipHttpErrorCheck (7+ only), a non-2xx WebException is caught and its real
@@ -1981,6 +2029,11 @@ function Invoke-ChangedFilesUpload {
     if ($httpCode -notmatch '^2') {
         [Console]::Error.WriteLine(
             "stride-hook: changed_files upload failed (HTTP $httpCode) for task $TaskId")
+    } else {
+        # (W2994) A 2xx means the server holds the diff, so the local copy in
+        # the working tree has done its job and is removed. Any other outcome
+        # ('000', a refused upload, a non-2xx) keeps it for the retry.
+        Remove-Item -LiteralPath $snapshotPath -Force -ErrorAction SilentlyContinue
     }
     return $httpCode
 }
@@ -2026,16 +2079,27 @@ function Get-TaskIdFromCommand {
 function Invoke-FinalizeAfterDoing {
     if ($HookName -ne 'after_doing') { return }
     $snapshotPath = Join-Path $ProjectDir '.stride-changed-files.json'
-    if (-not (Test-Path $snapshotPath)) { return }
-
-    $apiBase = Resolve-StrideApiUrl
-    $token = Resolve-StrideApiToken
 
     # (D127) Target the task id from the /complete URL, not the env cache, so a
     # stale TASK_ID from a hidden claim response cannot route the diff to the
     # wrong task. Fall back to the env-cache TASK_ID only if the URL carries no id.
+    # (W2994) Resolved BEFORE the snapshot check, because the no-review gate
+    # needs it.
     $taskId = Get-TaskIdFromCommand -CommandText $Command
     if (-not $taskId) { $taskId = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process') }
+
+    # (W2994, a port of stride W2993) A task that needs no review sends no
+    # diff: no PUT and no upload-state record, and a snapshot already on disk
+    # (from the bash twin or an earlier attempt) is removed, so nothing in the
+    # working tree still holds this diff.
+    if (Test-TaskSkipsDiffUpload -TaskId $taskId) {
+        Remove-Item -LiteralPath $snapshotPath -Force -ErrorAction SilentlyContinue
+        return
+    }
+    if (-not (Test-Path $snapshotPath)) { return }
+
+    $apiBase = Resolve-StrideApiUrl
+    $token = Resolve-StrideApiToken
     if (-not $apiBase -or -not $token -or -not $taskId) { return }
 
     $httpCode = Invoke-ChangedFilesUpload -TaskId $taskId -ApiBase $apiBase -Token $token
@@ -2111,6 +2175,10 @@ function Invoke-SelfHealChangedFilesUpload {
     $taskId = Get-TaskIdFromCommand -CommandText $Command
     if (-not $taskId) { $taskId = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process') }
     if (-not $taskId) { return }
+    # (W2994) A no-review task never uploads, so there is nothing to heal.
+    # Checked once the target task is known, so a flag that belongs to another
+    # task never suppresses this one's heal.
+    if (Test-TaskSkipsDiffUpload -TaskId $taskId) { return }
 
     # Healthy 2xx recorded for THIS task → do not re-upload (snapshot semantics
     # anchor at after_doing time; avoid pointless API load). Missing file,
