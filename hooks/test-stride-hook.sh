@@ -10846,6 +10846,157 @@ else
 fi
 
 # ============================================================
+# Test Group 48: server values in .stride-env-cache are data, never shell
+# (D494, a port of stride D280)
+# ============================================================
+# Every server-supplied value the hook writes to .stride-env-cache goes
+# through sq_escape, so a task title holding a single quote and shell syntax
+# never runs when a later phase sources the cache, and an apostrophe no longer
+# leaves a quote open that drops every cache line after it. Reuses the Group 9
+# helpers make_curl_stub and setup_put_repo.
+echo ""
+echo "=== Test Group 48: env-cache values are escaped (D494) ==="
+
+if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
+  echo "  SKIP: jq or git missing — Group 48 requires both (reuses Group 9 helpers)"
+else
+  # g48_claim_json <title> <needs_review>: a claim hook input whose response
+  # carries the given title, built with jq so no hand escaping is involved.
+  g48_claim_json() {
+    jq -nc --arg t "$1" --argjson nr "$2" '{
+      tool_input: {command: "curl -X POST https://stride.example.com/api/tasks/claim"},
+      tool_response: {
+        stdout: ({data: {id: 42, identifier: "W42", title: $t, status: "in_progress",
+                         complexity: "small", priority: "low", needs_review: $nr}} | tojson),
+        stderr: "", interrupted: false}}'
+  }
+  # g48_load <cache> <var>: the value <var> has after sourcing <cache> the way
+  # the hook does, printed between brackets so empty and padded values show.
+  g48_load() {
+    (
+      unset TASK_TITLE TASK_NEEDS_REVIEW TASK_BASE_REF TASK_ID GOAL_TITLE GOAL_ID
+      set -a
+      # shellcheck disable=SC1090
+      . "$1" 2>/dev/null || true
+      set +a
+      eval "printf '[%s]' \"\${$2:-}\""
+    )
+  }
+  G48_COMPLETE='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""}}'
+  G48_REVIEW='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""},"tool_response":{"stdout":"{\"data\":{\"id\":42},\"hooks\":[{\"name\":\"before_review\"}]}"}}'
+
+  # 48a: a title with a single quote and shell syntax runs in no phase.
+  for G48_FORM in quote subst; do
+    G48A=$(mktemp -d); G48A_STUB=$(mktemp -d)
+    make_curl_stub "$G48A_STUB" "$G48A/curl-call.txt" 0 200
+    G48A_MARK="$G48A_STUB/pwned"
+    case "$G48_FORM" in
+      quote) G48A_TITLE="x'; touch $G48A_MARK; echo '" ;;
+      subst) G48A_TITLE="Fix \$(touch $G48A_MARK) login \`touch $G48A_MARK\`" ;;
+    esac
+    (
+      setup_put_repo "$G48A" || exit 1
+      g48_claim_json "$G48A_TITLE" true | CLAUDE_PROJECT_DIR="$PWD" PATH="$G48A_STUB:$PATH" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+      echo "$G48_COMPLETE" | CLAUDE_PROJECT_DIR="$PWD" PATH="$G48A_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
+      echo "$G48_REVIEW" | CLAUDE_PROJECT_DIR="$PWD" PATH="$G48A_STUB:$PATH" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+    )
+    assert_eq "48a: hook test: a title with a single quote and shell syntax creates no marker file in any phase ($G48_FORM)" \
+      "no" "$([ -e "$G48A_MARK" ] && echo yes || echo no)"
+    assert_eq "48a: the hostile title round-trips through the cache ($G48_FORM)" \
+      "[$G48A_TITLE]" "$(g48_load "$G48A/.stride-env-cache" TASK_TITLE)"
+    rm -rf "$G48A" "$G48A_STUB"
+  done
+
+  # 48b: an apostrophe no longer drops the cache lines after it.
+  G48B=$(mktemp -d)
+  (
+    setup_put_repo "$G48B" || exit 1
+    g48_claim_json "Don't lose the flag" false | CLAUDE_PROJECT_DIR="$PWD" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  )
+  assert_eq "48b: hook test: a title with an apostrophe round-trips" \
+    "[Don't lose the flag]" "$(g48_load "$G48B/.stride-env-cache" TASK_TITLE)"
+  assert_eq "48b: the apostrophe title keeps TASK_NEEDS_REVIEW" \
+    "[false]" "$(g48_load "$G48B/.stride-env-cache" TASK_NEEDS_REVIEW)"
+  G48B_REF=$(g48_load "$G48B/.stride-env-cache" TASK_BASE_REF)
+  assert_eq "48b: the apostrophe title keeps TASK_BASE_REF" \
+    "[$(git -C "$G48B" rev-parse HEAD 2>/dev/null)]" "$G48B_REF"
+  assert_contains "48b: the apostrophe is written escaped" \
+    "TASK_TITLE='Don'\\''t lose the flag'" "$(cat "$G48B/.stride-env-cache" 2>/dev/null)"
+  rm -rf "$G48B"
+
+  # 48c: an empty title writes an empty quoted value.
+  G48C=$(mktemp -d)
+  (
+    setup_put_repo "$G48C" || exit 1
+    g48_claim_json "" true | CLAUDE_PROJECT_DIR="$PWD" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  )
+  assert_eq "48c: an empty title is cached as ''" \
+    "1" "$(grep -cx "TASK_TITLE=''" "$G48C/.stride-env-cache" 2>/dev/null || true)"
+  assert_eq "48c: the empty title keeps TASK_NEEDS_REVIEW" \
+    "[true]" "$(g48_load "$G48C/.stride-env-cache" TASK_NEEDS_REVIEW)"
+  rm -rf "$G48C"
+
+  # 48d: a title with a newline stays inside its quotes and reads back exactly.
+  G48D=$(mktemp -d)
+  G48D_TITLE="line one
+TASK_NEEDS_REVIEW='true'"
+  (
+    setup_put_repo "$G48D" || exit 1
+    g48_claim_json "$G48D_TITLE" false | CLAUDE_PROJECT_DIR="$PWD" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  )
+  assert_eq "48d: a newline title round-trips" \
+    "[$G48D_TITLE]" "$(g48_load "$G48D/.stride-env-cache" TASK_TITLE)"
+  assert_eq "48d: a flag smuggled in the title does not override the real one" \
+    "[false]" "$(g48_load "$G48D/.stride-env-cache" TASK_NEEDS_REVIEW)"
+  rm -rf "$G48D"
+
+  # 48e: the after_goal writer escapes values and drops keys that are not names.
+  G48E=$(mktemp -d)
+  G48E_MARK="$G48E/pwned"
+  G48E_PAYLOAD=$(jq -nc --arg v "Goal'; touch $G48E_MARK; echo '" --arg m "$G48E_MARK" \
+    '{data: {id: 7, parent_id: 99}, hooks: [{name: "after_goal", env: {GOAL_TITLE: $v, ("X;touch " + $m + ";Y"): "z"}}]}')
+  (
+    # shellcheck disable=SC1090
+    source "$HOOK_SCRIPT" 2>/dev/null || true
+    HAS_JQ=true
+    ENV_CACHE="$G48E/.stride-env-cache"
+    unset GOAL_ID
+    export_after_goal_env "$G48E_PAYLOAD" > /dev/null 2>&1
+  )
+  assert_eq "48e: an after_goal value round-trips" \
+    "[Goal'; touch $G48E_MARK; echo ']" "$(g48_load "$G48E/.stride-env-cache" GOAL_TITLE)"
+  assert_eq "48e: the parent-id GOAL_ID fallback is written quoted" \
+    "1" "$(grep -cx "GOAL_ID='99'" "$G48E/.stride-env-cache" 2>/dev/null || true)"
+  assert_eq "48e: a key that is not a variable name is never written" \
+    "0" "$(grep -c '^X' "$G48E/.stride-env-cache" 2>/dev/null || true)"
+  assert_eq "48e: sourcing the after_goal cache runs nothing" \
+    "no" "$([ -e "$G48E_MARK" ] && echo yes || echo no)"
+  rm -rf "$G48E"
+
+  # 48f: sq_escape round-trips the D280 value set through a real source.
+  G48F=$(mktemp -d)
+  G48F_OUT=$(
+    # shellcheck disable=SC1090
+    source "$HOOK_SCRIPT" 2>/dev/null || true
+    for G48_V in "yes" "" "'" "a'b" "a'\\''b" 'Fix $(cmd)' 'tick `x`' 'back\slash' "  padded  " "ends'"; do
+      printf 'PROBE=%s\n' "$(sq_escape "$G48_V")" > "$G48F/probe"
+      G48_GOT=$( . "$G48F/probe"; printf '%s' "$PROBE" )
+      if [ "$G48_GOT" = "$G48_V" ]; then printf 'ok;'; else printf 'BAD[%s];' "$G48_V"; fi
+    done
+  )
+  assert_eq "48f: sq_escape output sources back byte-equal" \
+    "ok;ok;ok;ok;ok;ok;ok;ok;ok;ok;" "$G48F_OUT"
+  rm -rf "$G48F"
+
+  # 48g: a cache written before the fix (plain quoted values) still loads.
+  G48G=$(mktemp -d)
+  printf "TASK_ID='42'\nTASK_TITLE='Legacy title'\nTASK_NEEDS_REVIEW='false'\n" > "$G48G/cache"
+  assert_eq "48g: a legacy-quoted cache still loads" \
+    "[Legacy title]" "$(g48_load "$G48G/cache" TASK_TITLE)"
+  rm -rf "$G48G"
+fi
+
+# ============================================================
 # Summary
 # ============================================================
 echo ""

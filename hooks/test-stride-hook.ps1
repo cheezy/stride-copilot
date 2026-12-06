@@ -1580,8 +1580,8 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimA -Phase 'post' -ProjectDir $brA
     Assert-Exit "10a: inline JSON claim exits 0" 0 $r.ExitCode
     $cacheA = Get-Content -Raw -Path (Join-Path $brA '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10a: inline JSON writes the identifier" "TASK_IDENTIFIER=W42" $cacheA
-    Assert-Contains "10a: inline JSON sets TASK_BASE_REF to current HEAD" "TASK_BASE_REF=$headA" $cacheA
+    Assert-Contains "10a: inline JSON writes the identifier" "TASK_IDENTIFIER='W42'" $cacheA
+    Assert-Contains "10a: inline JSON sets TASK_BASE_REF to current HEAD" "TASK_BASE_REF='$headA'" $cacheA
 
     # 10b: a persisted-output notice pointing at a readable file containing the
     # API JSON writes the full cache from the file content.
@@ -1598,8 +1598,8 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimB -Phase 'post' -ProjectDir $brB
     Assert-Exit "10b: persisted-file claim exits 0" 0 $r.ExitCode
     $cacheB = Get-Content -Raw -Path (Join-Path $brB '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10b: persisted file supplies the identifier" "TASK_IDENTIFIER=W77" $cacheB
-    Assert-Contains "10b: persisted file path sets TASK_BASE_REF to HEAD" "TASK_BASE_REF=$headB" $cacheB
+    Assert-Contains "10b: persisted file supplies the identifier" "TASK_IDENTIFIER='W77'" $cacheB
+    Assert-Contains "10b: persisted file path sets TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headB'" $cacheB
 
     # 10c: garbage stdout with no persisted file refreshes only TASK_BASE_REF,
     # preserves the prior TASK_ID line, and removes the stale snapshot.
@@ -1614,7 +1614,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     Assert-Exit "10c: garbage-stdout claim exits 0" 0 $r.ExitCode
     $cacheC = Get-Content -Raw -Path (Join-Path $brC '.stride-env-cache') -ErrorAction SilentlyContinue
     Assert-Contains "10c: garbage stdout preserves the prior TASK_ID" "TASK_ID=42" $cacheC
-    Assert-Contains "10c: garbage stdout still refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF=$headC" $cacheC
+    Assert-Contains "10c: garbage stdout still refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headC'" $cacheC
     if (-not (Test-Path (Join-Path $brC '.stride-changed-files.json'))) {
         Write-Host "  PASS: 10c: base-ref-only refresh removes the stale snapshot" -ForegroundColor Green
         $script:PASS++
@@ -1635,7 +1635,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     Assert-Exit "10d: missing-persisted-file claim exits 0" 0 $r.ExitCode
     $cacheD = Get-Content -Raw -Path (Join-Path $brD '.stride-env-cache') -ErrorAction SilentlyContinue
     Assert-Contains "10d: missing persisted file preserves the prior TASK_ID" "TASK_ID=42" $cacheD
-    Assert-Contains "10d: missing persisted file refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF=$headD" $cacheD
+    Assert-Contains "10d: missing persisted file refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headD'" $cacheD
 
     # 10e: a non-claim post invocation (complete URL) leaves TASK_BASE_REF
     # untouched at the previously-recorded base ref.
@@ -1687,7 +1687,7 @@ echo "claimed"
     Assert-Exit "10g: non-JSON-persisted-file claim exits 0" 0 $r.ExitCode
     $cacheG = Get-Content -Raw -Path (Join-Path $brG '.stride-env-cache') -ErrorAction SilentlyContinue
     Assert-Contains "10g: non-JSON persisted file preserves the prior TASK_ID" "TASK_ID=42" $cacheG
-    Assert-Contains "10g: non-JSON persisted file refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF=$headG" $cacheG
+    Assert-Contains "10g: non-JSON persisted file refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headG'" $cacheG
 
     # 10h: garbage stdout with NO pre-existing cache creates one containing only
     # TASK_BASE_REF (no TASK_ identity lines to preserve).
@@ -1701,7 +1701,7 @@ echo "claimed"
     $r = Invoke-HookScript -InputJson $claimH -Phase 'post' -ProjectDir $brH
     Assert-Exit "10h: absent-cache claim exits 0" 0 $r.ExitCode
     $cacheH = Get-Content -Raw -Path (Join-Path $brH '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10h: absent cache is created with TASK_BASE_REF at HEAD" "TASK_BASE_REF=$headH" $cacheH
+    Assert-Contains "10h: absent cache is created with TASK_BASE_REF at HEAD" "TASK_BASE_REF='$headH'" $cacheH
     Assert-NotContains "10h: no spurious TASK_ID line created" "TASK_ID=" $cacheH
 
     # 10i: a persisted-output path containing spaces is recovered intact. Guards
@@ -1718,7 +1718,7 @@ echo "claimed"
     $r = Invoke-HookScript -InputJson $claimI -Phase 'post' -ProjectDir $brI
     Assert-Exit "10i: spaced-path claim exits 0" 0 $r.ExitCode
     $cacheI = Get-Content -Raw -Path (Join-Path $brI '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10i: persisted path with spaces is recovered" "TASK_IDENTIFIER=W88" $cacheI
+    Assert-Contains "10i: persisted path with spaces is recovered" "TASK_IDENTIFIER='W88'" $cacheI
 
     # 10j: an id-only persisted payload (no {"data":...} envelope) caches its
     # identity lines instead of throwing under StrictMode and falling through.
@@ -1735,8 +1735,8 @@ echo "claimed"
     $r = Invoke-HookScript -InputJson $claimJ -Phase 'post' -ProjectDir $brJ
     Assert-Exit "10j: id-only persisted payload claim exits 0" 0 $r.ExitCode
     $cacheJ = Get-Content -Raw -Path (Join-Path $brJ '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10j: id-only persisted payload caches the identifier" "TASK_IDENTIFIER=W99" $cacheJ
-    Assert-Contains "10j: id-only persisted payload sets TASK_BASE_REF to HEAD" "TASK_BASE_REF=$headJ" $cacheJ
+    Assert-Contains "10j: id-only persisted payload caches the identifier" "TASK_IDENTIFIER='W99'" $cacheJ
+    Assert-Contains "10j: id-only persisted payload sets TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headJ'" $cacheJ
 }
 
 # ============================================================
@@ -2124,7 +2124,7 @@ $d15bCache = ''
 if (Test-Path (Join-Path $d15bProj '.stride-env-cache')) {
     $d15bCache = Get-Content (Join-Path $d15bProj '.stride-env-cache') -Raw -Encoding UTF8
 }
-Assert-Contains "15b: truncated claim recovers identifier from the canonical file" "TASK_IDENTIFIER=W609" $d15bCache
+Assert-Contains "15b: truncated claim recovers identifier from the canonical file" "TASK_IDENTIFIER='W609'" $d15bCache
 
 # 15c (W1609): a valid claim stdout is captured to the canonical response file.
 $d15cProj = Join-Path $TmpDir 'd119-capture'
@@ -2262,7 +2262,7 @@ $w16aCache = ''
 if (Test-Path (Join-Path $w16aProj '.stride-env-cache')) {
     $w16aCache = Get-Content (Join-Path $w16aProj '.stride-env-cache') -Raw -Encoding UTF8
 }
-Assert-Contains "16a: env cache carries GOAL_ID for the follow-up PATCH" "GOAL_ID=55" $w16aCache
+Assert-Contains "16a: env cache carries GOAL_ID for the follow-up PATCH" "GOAL_ID='55'" $w16aCache
 
 # 16b: truncated stdout + present file whose after_goal env OMITS GOAL_ID but
 # data.parent_id is set -> parent-id fallback exports GOAL_ID under truncation.
@@ -2385,7 +2385,7 @@ git pull -q origin main
         $script:PASS++
     }
     $d142Cache = Get-Content -Raw -Path (Join-Path $cloneA '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "17a: claim records the POST-pull branch point as TASK_BASE_REF" "TASK_BASE_REF=$postPull" $d142Cache
+    Assert-Contains "17a: claim records the POST-pull branch point as TASK_BASE_REF" "TASK_BASE_REF='$postPull'" $d142Cache
     Assert-NotContains "17a: the stale prior-session TASK_BASE_REF was replaced" "1111111111111111111111111111111111111111" $d142Cache
 
     # 17b: committed-range override — a baseline entry whose path the task's
@@ -5824,8 +5824,9 @@ Assert-Contains "47j: an inherited false flag does not skip the upload" "task_id
 
 # 47i: the claim caches TASK_NEEDS_REVIEW from the claim response only, as a
 # lower-case true/false, always after every task-text line, and with an empty
-# value when the server omits it -- so a flag line smuggled in through a newline
-# in the title ('forged') is overridden by the loader's last-write-wins.
+# value when the server omits it. Since D494 every value is quoted and line
+# terminators are flattened first, so a newline in the title ('forged') no
+# longer starts a line of its own; the flag line still comes last regardless.
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     Write-Host "  SKIP: git not available — 47i requires it" -ForegroundColor Yellow
 } else {
@@ -5841,14 +5842,149 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         $g30Cache = Get-Content -Raw -Path (Join-Path $g30Repo '.stride-env-cache') -ErrorAction SilentlyContinue
         $g30Last = Get-Content -Path (Join-Path $g30Repo '.stride-env-cache') -ErrorAction SilentlyContinue | Where-Object { $_ -match '^TASK_NEEDS_REVIEW=' } | Select-Object -Last 1
         if ($g30Nr -eq 'absent') {
-            Assert-Eq "47i: claim without needs_review writes an empty TASK_NEEDS_REVIEW, the last flag line" 'TASK_NEEDS_REVIEW=' $g30Last
+            Assert-Eq "47i: claim without needs_review writes an empty TASK_NEEDS_REVIEW, the last flag line" "TASK_NEEDS_REVIEW=''" $g30Last
         } elseif ($g30Nr -eq 'forged') {
-            Assert-Contains "47i: a newline in the title does add its own line (the pre-existing gap)" 'TASK_NEEDS_REVIEW=false' $g30Cache
-            Assert-Eq "47i: but the claim's own empty flag line comes last, so the forged false never reaches the gate" 'TASK_NEEDS_REVIEW=' $g30Last
+            $g30FlagLines = @(Get-Content -Path (Join-Path $g30Repo '.stride-env-cache') -ErrorAction SilentlyContinue | Where-Object { $_ -match '^TASK_NEEDS_REVIEW=' })
+            Assert-Eq "47i: a newline in the title no longer adds a line of its own (D494)" '1' "$($g30FlagLines.Count)"
+            Assert-Eq "47i: and the claim's own empty flag line is the one the gate reads" "TASK_NEEDS_REVIEW=''" $g30Last
         } else {
-            Assert-Eq "47i: the claim's flag is the last flag line ($g30Nr)" "TASK_NEEDS_REVIEW=$g30Nr" $g30Last
-            Assert-Contains "47i: claim with needs_review $g30Nr caches TASK_NEEDS_REVIEW=$g30Nr" "TASK_NEEDS_REVIEW=$g30Nr" $g30Cache
+            Assert-Eq "47i: the claim's flag is the last flag line ($g30Nr)" "TASK_NEEDS_REVIEW='$g30Nr'" $g30Last
+            Assert-Contains "47i: claim with needs_review $g30Nr caches TASK_NEEDS_REVIEW='$g30Nr'" "TASK_NEEDS_REVIEW='$g30Nr'" $g30Cache
         }
+    }
+}
+
+# ============================================================
+# Test Group 31: server values in .stride-env-cache are data, never shell
+# (D494, a port of stride D280)
+# ============================================================
+# Mirror of test-stride-hook.sh Test Group 48. Every server-supplied value is
+# flattened, then single-quote escaped exactly as the bash twin's sq_escape
+# does, because the bash twin SOURCES this file; the loader unquotes it with
+# ConvertFrom-ShSingleQuoted (the exact inverse, never a Trim) and still reads
+# a legacy bare cache verbatim.
+Write-Host ""
+Write-Host "=== Test Group 31: env-cache values are escaped (D494) ==="
+
+$g31Src = Get-Content -Raw -Path $HookScript
+$g31Ast = [System.Management.Automation.Language.Parser]::ParseInput($g31Src, [ref]$null, [ref]$null)
+$g31Missing = @()
+foreach ($g31Name in @('ConvertTo-ShSingleQuoted', 'ConvertTo-FlatEnvValue', 'ConvertFrom-ShSingleQuoted', 'Test-EnvCacheKey', 'Get-EnvCacheRecords')) {
+    $g31Fn = $g31Ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $g31Name }, $true)
+    if ($g31Fn) { . ([scriptblock]::Create($g31Fn.Extent.Text)) } else { $g31Missing += $g31Name }
+}
+$g31Bash = Get-Command bash -ErrorAction SilentlyContinue
+if ($g31Missing.Count -gt 0) {
+    Write-Host "  FAIL: 48-harness: helpers not found in the hook: $($g31Missing -join ', ')" -ForegroundColor Red
+    $script:FAIL++
+} else {
+    # 48h: the escaper and the loader's unquote are exact inverses.
+    $g31Values = @('yes', '', "'", "a'b", "a'\''b", 'Fix $(cmd)', 'tick `x`', 'back\slash', '  padded  ', "ends'")
+    $g31Out = ''
+    foreach ($g31V in $g31Values) {
+        $g31Got = ConvertFrom-ShSingleQuoted -Value (ConvertTo-ShSingleQuoted -Value $g31V)
+        $g31Out += $(if ($g31Got -ceq $g31V) { 'ok;' } else { "BAD[$g31V];" })
+    }
+    Assert-Eq "48h: quote then unquote round-trips the D280 value set" ('ok;' * $g31Values.Count) $g31Out
+    Assert-Eq "48h: hook test: the PowerShell loader unquotes 'a'\''b' exactly" "a'b" (ConvertFrom-ShSingleQuoted -Value "'a'\''b'")
+    Assert-Eq "48h: a legacy bare value passes through" '6341' (ConvertFrom-ShSingleQuoted -Value '6341')
+    Assert-Eq "48h: '' unwraps to empty" '' (ConvertFrom-ShSingleQuoted -Value "''")
+    Assert-Eq "48h: a lone quote passes through" "'" (ConvertFrom-ShSingleQuoted -Value "'")
+    Assert-Eq "48h: line terminators flatten to spaces" 'a b  c d' (ConvertTo-FlatEnvValue -Value "a`nb`r`nc`rd")
+    Assert-Eq "48h: a plain key is accepted" 'True' "$(Test-EnvCacheKey -Key 'GOAL_TITLE')"
+    Assert-Eq "48h: a key with shell syntax is refused" 'False' "$(Test-EnvCacheKey -Key 'X;touch y;Y')"
+    Assert-Eq "48h: a key starting with a digit is refused" 'False' "$(Test-EnvCacheKey -Key '1X')"
+    Assert-Eq "48h: a key with a trailing newline is refused" 'False' "$(Test-EnvCacheKey -Key "reboot`n")"
+    Assert-Eq "48h: U+0085, U+2028 and U+2029 flatten to spaces" 'a b c d' (ConvertTo-FlatEnvValue -Value ("a{0}b{1}c{2}d" -f [char]0x85, [char]0x2028, [char]0x2029))
+
+    # 48l: a value the bash twin quoted across lines (sq_escape output) is joined, so a KEY=value
+    # line inside a quoted title is never a record of its own, and a legacy
+    # line with an unescaped apostrophe swallows nothing after it.
+    $g31Multi = @("TASK_TITLE='line one", "PATH=/evil", "TASK_NEEDS_REVIEW='\''false'\''", "x'\''y'", "TASK_NEEDS_REVIEW='true'")
+    $g31Recs = @(Get-EnvCacheRecords -Lines $g31Multi)
+    Assert-Eq "48l: a multi-line quoted value is one record" 'TASK_TITLE,TASK_NEEDS_REVIEW' (($g31Recs | ForEach-Object { $_.Key }) -join ',')
+    Assert-Eq "48l: the multi-line value unquotes exactly" "line one`nPATH=/evil`nTASK_NEEDS_REVIEW='false'`nx'y" $g31Recs[0].Value
+    Assert-Eq "48l: the record after it still loads" 'true' $g31Recs[1].Value
+    $g31Legacy = @(Get-EnvCacheRecords -Lines @("TASK_TITLE='Don't stop'", "TASK_NEEDS_REVIEW='false'", "TASK_ID=42"))
+    Assert-Eq "48l: a legacy unescaped apostrophe line swallows nothing after it" 'TASK_TITLE,TASK_NEEDS_REVIEW,TASK_ID' (($g31Legacy | ForEach-Object { $_.Key }) -join ',')
+    Assert-Eq "48l: and the line after it unquotes" 'false' $g31Legacy[1].Value
+    $g31BadKey = @(Get-EnvCacheRecords -Lines @("BAD KEY='x'", "  TASK_ID='7'  "))
+    Assert-Eq "48l: a key that is not a variable name is skipped; padding is trimmed" 'TASK_ID=7' (($g31BadKey | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',')
+
+    if (-not $g31Bash) {
+        Write-Host "  SKIP: bash not available — the cross-twin checks require it" -ForegroundColor Yellow
+    } else {
+        # 48i: Cross-twin parity, writers: this twin's quoting is byte-equal to
+        # the bash twin's sq_escape, and bash sources it back exactly.
+        $g31Probe = Join-Path $TmpDir 'g31-probe'
+        $g31Parity = ''
+        $g31Source = ''
+        $g31ShHook = Join-Path $ScriptDir 'stride-hook.sh'
+        foreach ($g31V in $g31Values) {
+            $g31Mine = ConvertTo-ShSingleQuoted -Value $g31V
+            $g31Theirs = (& bash -c 'source "$1" >/dev/null 2>&1; sq_escape "$2"' _ $g31ShHook $g31V | Out-String)
+            $g31Theirs = $g31Theirs -replace "\r?\n\z", ''
+            $g31Parity += $(if ($g31Mine -ceq $g31Theirs) { 'ok;' } else { "BAD[$g31V];" })
+            [System.IO.File]::WriteAllText($g31Probe, "PROBE=$g31Mine`n")
+            $g31Back = (& bash -c '. "$1"; printf "%s|" "$PROBE"' _ $g31Probe | Out-String) -replace "\r?\n\z", ''
+            $g31Source += $(if ($g31Back -ceq "$g31V|") { 'ok;' } else { "BAD[$g31V];" })
+        }
+        Assert-Eq "48i: Cross-twin parity: this twin quotes byte-equal to bash's sq_escape" ('ok;' * $g31Values.Count) $g31Parity
+        Assert-Eq "48i: bash sources this twin's quoting back byte-equal" ('ok;' * $g31Values.Count) $g31Source
+    }
+}
+
+if (-not (Get-Command git -ErrorAction SilentlyContinue) -or -not $g31Bash) {
+    Write-Host "  SKIP: git or bash not available — 48j/48k require both" -ForegroundColor Yellow
+} else {
+    # 48j: a hostile title claimed by this twin runs nothing when the bash twin
+    # sources the cache, and round-trips (the claim writes, bash reads).
+    foreach ($g31Form in @('quote', 'subst')) {
+        $g31Repo = New-GitRepo -Name "g31-claim-$g31Form"
+        $g31Mark = Join-Path $g31Repo 'pwned'
+        $g31Title = if ($g31Form -eq 'quote') { "x'; touch $g31Mark; echo '" } else { "Fix `$(touch $g31Mark) login" }
+        $g31Data = @{ id = 42; identifier = 'W42'; title = $g31Title; status = 'in_progress'; complexity = 'small'; priority = 'low'; needs_review = $false } | ConvertTo-Json -Compress
+        $g31Claim = @{
+            tool_input = @{ command = 'curl -X POST https://stride.example.com/api/tasks/claim' }
+            tool_response = @{ stdout = "{`"data`":$g31Data}"; stderr = ''; interrupted = $false }
+        } | ConvertTo-Json -Compress
+        $r = Invoke-HookScript -InputJson $g31Claim -Phase 'post' -ProjectDir $g31Repo
+        $g31Cache = Join-Path $g31Repo '.stride-env-cache'
+        $g31Back = (& bash -c 'set -a; . "$1" 2>/dev/null; set +a; printf "%s|%s|%s" "$TASK_TITLE" "$TASK_NEEDS_REVIEW" "$TASK_STATUS"' _ $g31Cache | Out-String) -replace "\r?\n\z", ''
+        Assert-Eq "48j: hook test: a title with a single quote and shell syntax creates no marker file when bash sources it ($g31Form)" 'False' "$(Test-Path $g31Mark)"
+        Assert-Eq "48j: Cross-twin parity: a cache written by this twin loads in bash ($g31Form)" "$g31Title|false|in_progress" $g31Back
+        Assert-Contains "48j: the stop gate's quoted status shape is written ($g31Form)" "TASK_STATUS='in_progress'" (Get-Content -Raw -Path $g31Cache -ErrorAction SilentlyContinue)
+    }
+
+    # 48k: Cross-twin parity, loader: a cache in the bash twin's format (an
+    # apostrophe title, quoted flag and base) reaches a section as bare values,
+    # and a legacy bare cache still loads. The section runs in bash and only
+    # prints the environment the loader set, so this is the loader alone.
+    foreach ($g31Case in @('quoted', 'legacy', 'multiline')) {
+        $g31Dir = Join-Path $TmpDir "g31-load-$g31Case"
+        New-Item -ItemType Directory -Path $g31Dir -Force | Out-Null
+        Set-Content -Path (Join-Path $g31Dir '.stride.md') -Encoding UTF8 -Value @'
+## after_doing
+```bash
+printf '[%s][%s][%s]' "$TASK_TITLE" "$TASK_NEEDS_REVIEW" "$TASK_BASE_REF" > loaded.out
+```
+'@
+        $g31Lines = if ($g31Case -eq 'quoted') {
+            "TASK_ID='99'`nTASK_TITLE='Don'\''t lose it'`nTASK_NEEDS_REVIEW='true'`nTASK_BASE_REF='abc'"
+        } elseif ($g31Case -eq 'multiline') {
+            # As the bash twin's sq_escape writes a title holding a newline.
+            "TASK_ID='99'`nTASK_TITLE='one`nTASK_BASE_REF=evil`ntwo'`nTASK_NEEDS_REVIEW='true'`nTASK_BASE_REF='abc'"
+        } else {
+            "TASK_ID=99`nTASK_TITLE=Legacy title`nTASK_NEEDS_REVIEW=true`nTASK_BASE_REF=abc"
+        }
+        Set-Content -Path (Join-Path $g31Dir '.stride-env-cache') -Value $g31Lines -Encoding UTF8
+        $r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g31Dir
+        $g31Want = switch ($g31Case) {
+            'quoted' { "[Don't lose it][true][abc]" }
+            'multiline' { "[one`nTASK_BASE_REF=evil`ntwo][true][abc]" }
+            default { '[Legacy title][true][abc]' }
+        }
+        Assert-Eq "48k: the loader hands a section exact values ($g31Case cache)" $g31Want (Get-Content -Raw -Path (Join-Path $g31Dir 'loaded.out') -ErrorAction SilentlyContinue)
     }
 }
 

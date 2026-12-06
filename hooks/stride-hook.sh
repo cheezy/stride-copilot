@@ -63,6 +63,29 @@ _b64_decode() {
     || true
 }
 
+# (D494, a port of stride D280) Single-quote a value for a file sourced by the
+# shell. Embedded single quotes become '\'' (close quote, escaped quote,
+# reopen quote) and nothing inside single quotes is ever interpreted, so a
+# server-supplied value such as a crafted task title cannot run as shell code
+# when a later phase sources .stride-env-cache, and an apostrophe can no longer
+# leave a quote open that swallows every cache line after it. Newlines are
+# kept, as in stride: bash reads a quoted newline back exactly.
+sq_escape() {
+  local _q="'\\''"
+  local _v="${1//\'/$_q}"
+  printf "'%s'" "$_v"
+}
+
+# (D494) A cache key must be a plain shell variable name. The after_goal env
+# keys come from the server, and a key is written outside the quotes, so a
+# key that is not a name is never written to a sourced file.
+env_key_ok() {
+  case "$1" in
+    ''|[0-9]*|*[!A-Za-z0-9_]*) return 1 ;;
+  esac
+  return 0
+}
+
 # Compute the claim-time dirty baseline (W1516): one "<blobsha>\t<path>" line per
 # path git currently reports as modified/staged/untracked-not-ignored, where the
 # blob sha is git's content hash of the CURRENT file. A later capture compares a
@@ -1963,13 +1986,14 @@ export_after_goal_env() {
   _keys=$(echo "$_env" | jq -r 'keys_unsorted[]' 2>/dev/null || printf '')
   if [ -n "$_keys" ]; then
     while IFS= read -r _key; do
-      [ -n "$_key" ] || continue
+      env_key_ok "$_key" || continue
       _val=$(echo "$_env" | jq -r --arg k "$_key" '.[$k] | if . == null then "" else tostring end' 2>/dev/null || printf '')
       export "$_key=$_val"
       # (W1612) Persist to the env cache as well, so the agent's SEPARATE
       # follow-up PATCH /api/tasks/:goal_id/after_goal process (which does NOT
       # inherit this hook's process env) can read GOAL_* too.
-      printf "%s='%s'\n" "$_key" "$_val" >> "$ENV_CACHE" 2>/dev/null || true
+      # (D494) The value is server-supplied: escape it, never wrap it raw.
+      printf '%s=%s\n' "$_key" "$(sq_escape "$_val")" >> "$ENV_CACHE" 2>/dev/null || true
     done <<< "$_keys"
   fi
 
@@ -1983,7 +2007,7 @@ export_after_goal_env() {
     _parent=$(echo "$_payload" | jq -r '.data.parent_id // .parent_id // empty' 2>/dev/null || true)
     if [ -n "$_parent" ] && [ "$_parent" != "null" ]; then
       export "GOAL_ID=$_parent"
-      printf "GOAL_ID='%s'\n" "$_parent" >> "$ENV_CACHE" 2>/dev/null || true
+      printf 'GOAL_ID=%s\n' "$(sq_escape "$_parent")" >> "$ENV_CACHE" 2>/dev/null || true
     fi
   fi
 }
@@ -2976,23 +3000,25 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
       printf 'stride-hook: this claim could not prove the response is its own task; no task file written\n' >&2
     fi
 
-    # Values are single-quoted to handle spaces in titles/descriptions. Identity
+    # Values are single-quote escaped via sq_escape (D494, a port of stride
+    # D280), so a title with spaces, an apostrophe or shell syntax is stored as
+    # data and sourced back exactly. Identity
     # lines ONLY — no TASK_BASE_REF / TASK_DIRTY_BASELINE / TASK_BASE_REF_TRUSTED
     # (finalize_before_doing writes those post-section); overwriting the whole
     # cache here also strips any inherited base/baseline/trust marker.
     {
-      echo "TASK_ID='$(echo "$TASK_JSON" | jq -r '.id // empty')'"
-      echo "TASK_IDENTIFIER='$(echo "$TASK_JSON" | jq -r '.identifier // empty')'"
-      echo "TASK_TITLE='$(echo "$TASK_JSON" | jq -r '.title // empty')'"
-      echo "TASK_STATUS='$(echo "$TASK_JSON" | jq -r '.status // empty')'"
-      echo "TASK_COMPLEXITY='$(echo "$TASK_JSON" | jq -r '.complexity // empty')'"
-      echo "TASK_PRIORITY='$(echo "$TASK_JSON" | jq -r '.priority // empty')'"
+      echo "TASK_ID=$(sq_escape "$(echo "$TASK_JSON" | jq -r '.id // empty')")"
+      echo "TASK_IDENTIFIER=$(sq_escape "$(echo "$TASK_JSON" | jq -r '.identifier // empty')")"
+      echo "TASK_TITLE=$(sq_escape "$(echo "$TASK_JSON" | jq -r '.title // empty')")"
+      echo "TASK_STATUS=$(sq_escape "$(echo "$TASK_JSON" | jq -r '.status // empty')")"
+      echo "TASK_COMPLEXITY=$(sq_escape "$(echo "$TASK_JSON" | jq -r '.complexity // empty')")"
+      echo "TASK_PRIORITY=$(sq_escape "$(echo "$TASK_JSON" | jq -r '.priority // empty')")"
       # (W2994) The server's needs_review flag, read from this claim response
       # and nowhere else, as "true"/"false". Only a JSON boolean is written:
       # an older server that omits it leaves the value empty, which the diff
       # gate reads as "upload" (task_skips_diff_upload). Not `// empty`, which
       # would drop a literal false.
-      echo "TASK_NEEDS_REVIEW='$(echo "$TASK_JSON" | jq -r 'if (.needs_review | type) == "boolean" then (.needs_review | tostring) else empty end' 2>/dev/null)'"
+      echo "TASK_NEEDS_REVIEW=$(sq_escape "$(echo "$TASK_JSON" | jq -r 'if (.needs_review | type) == "boolean" then (.needs_review | tostring) else empty end' 2>/dev/null)")"
     } > "$ENV_CACHE" 2>/dev/null || true
   elif [ -f "$ENV_CACHE" ]; then
     # (W1086/D142) No parseable response and no usable persisted file: keep the

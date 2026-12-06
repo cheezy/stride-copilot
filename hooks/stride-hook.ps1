@@ -40,6 +40,105 @@ $script:AttachmentTaskText = $null
 # host's 300 s hook timeout however long the before_doing section ran.
 $script:HookStartUtc = [DateTime]::UtcNow
 
+# --- (D494, a port of stride D280) .stride-env-cache value quoting ---
+#
+# The cache is SOURCED by the bash twin, so every value is written the way the
+# bash twin's sq_escape writes it, and this twin's loader unquotes it exactly.
+# The writer change and the loader change have to land together: escaped
+# writers with a verbatim loader would hand every consumer a quoted value, and
+# a verbatim writer lets a server-supplied title run as shell code in bash.
+
+# Quote a value the way bash's sq_escape does, for a file bash SOURCES: wrap in
+# single quotes and render every embedded ' as the four characters '\'' (close,
+# escaped literal quote, reopen). Inside single quotes bash treats $, backtick
+# and backslash as inert, so a hostile value stays data.
+#
+# .Replace(), NOT -replace: -replace is regex and its replacement string treats
+# $ specially, which a later edit could trip over.
+function ConvertTo-ShSingleQuoted {
+    param([string]$Value)
+    if ($null -eq $Value) { $Value = '' }
+    return "'" + $Value.Replace("'", "'\''") + "'"
+}
+
+# Flatten every line terminator a reader of this cache might honour, before
+# quoting, so a server-supplied value can never start a second cache line in
+# this twin's line-based loader.
+function ConvertTo-FlatEnvValue {
+    param([string]$Value)
+    if ($null -eq $Value) { return '' }
+    return ($Value -replace '[\r\n\u0085\u2028\u2029]', ' ')
+}
+
+# The exact inverse of ConvertTo-ShSingleQuoted, for the bulk loader. bash gets
+# unquoting free from `. "$ENV_CACHE"`; this loader is a line regex, so it must
+# unquote itself or every consumer sees a value wrapped in quotes.
+#
+# NOT a .Trim("'"): trimming is not the inverse of the escaper. On 'a'\''b' it
+# would leave the interior \'' in place, and on a value that legitimately ends
+# in a quote it eats real data.
+#
+# A value without surrounding quotes is returned verbatim: a cache written by a
+# pre-D494 twin holds bare values, and this loader still has to read those.
+function ConvertFrom-ShSingleQuoted {
+    param([string]$Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value.Length -lt 2) { return $Value }
+    if ($Value[0] -ne "'" -or $Value[$Value.Length - 1] -ne "'") { return $Value }
+    return $Value.Substring(1, $Value.Length - 2).Replace("'\''", "'")
+}
+
+# A cache key must be a plain shell variable name: keys are written outside the
+# quotes, and the after_goal env keys come from the server.
+# \A and \z, never ^ and $: .NET's $ also matches before a final newline,
+# which would admit a key such as "reboot<newline>" and write a bare command
+# line into a file bash sources.
+function Test-EnvCacheKey {
+    param([string]$Key)
+    return ($null -ne $Key -and $Key -cmatch '\A[A-Za-z_][A-Za-z0-9_]*\z')
+}
+
+# Parse .stride-env-cache lines into Key/Value records for the bulk loader.
+#
+# The bash twin keeps a newline inside an sq_escape'd value (bash reads it back
+# exactly), so a value it wrote can span lines. A value that opens a quote and
+# does not close it on its own line is joined with the following lines up to
+# the first line that completes it, so a "KEY=value" line inside a quoted title
+# is never read as a record of its own and the title is unquoted exactly. If no
+# later line completes it (a legacy cache with an unescaped apostrophe), the
+# line is read on its own, as before, and nothing after it is swallowed. A key
+# that is not a plain variable name is skipped.
+function Get-EnvCacheRecords {
+    param([string[]]$Lines)
+    $records = New-Object System.Collections.Generic.List[object]
+    if ($null -eq $Lines) { return @() }
+    $complete = "\A'(?:[^']|'\\'')*'\z"
+    $i = 0
+    while ($i -lt $Lines.Count) {
+        $start = ([string]$Lines[$i]).TrimStart()
+        $i++
+        if (-not $start -or $start -notmatch '^([^=]+)=(.*)$') { continue }
+        $key = $Matches[1]
+        $rest = $Matches[2]
+        $value = $rest.TrimEnd()
+        if ($value.StartsWith("'") -and $value -notmatch $complete) {
+            $joined = $rest
+            for ($j = $i; $j -lt $Lines.Count; $j++) {
+                $joined = $joined + "`n" + [string]$Lines[$j]
+                $candidate = $joined.TrimEnd()
+                if ($candidate -match $complete) {
+                    $value = $candidate
+                    $i = $j + 1
+                    break
+                }
+            }
+        }
+        if (-not (Test-EnvCacheKey -Key $key)) { continue }
+        $records.Add([pscustomobject]@{ Key = $key; Value = (ConvertFrom-ShSingleQuoted -Value $value) })
+    }
+    return $records.ToArray()
+}
+
 # Exit early if no phase argument or no .stride.md
 if (-not $Phase) { exit 0 }
 if (-not (Test-Path $StrideMd)) { exit 0 }
@@ -1744,13 +1843,17 @@ if ($HookName -eq 'before_doing') {
                 [Console]::Error.WriteLine('stride-hook: the task file could not be written; continuing')
             }
 
+                # (D494, a port of stride D280) Every value is server-supplied
+                # and the bash twin SOURCES this file: flatten line terminators,
+                # then single-quote escape exactly as bash's sq_escape does. The
+                # loader below unquotes with ConvertFrom-ShSingleQuoted.
                 $cacheLines = @(
-                    "TASK_ID=$($taskJson.id)"
-                    "TASK_IDENTIFIER=$($taskJson.identifier)"
-                    "TASK_TITLE=$($taskJson.title)"
-                    "TASK_STATUS=$($taskJson.status)"
-                    "TASK_COMPLEXITY=$($taskJson.complexity)"
-                    "TASK_PRIORITY=$($taskJson.priority)"
+                    "TASK_ID=" + (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value "$($taskJson.id)"))
+                    "TASK_IDENTIFIER=" + (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value "$($taskJson.identifier)"))
+                    "TASK_TITLE=" + (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value "$($taskJson.title)"))
+                    "TASK_STATUS=" + (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value "$($taskJson.status)"))
+                    "TASK_COMPLEXITY=" + (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value "$($taskJson.complexity)"))
+                    "TASK_PRIORITY=" + (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value "$($taskJson.priority)"))
                 )
                 # (W2994) The server's needs_review flag, read from this claim
                 # response and nowhere else, as "true"/"false". Only a JSON
@@ -1764,7 +1867,7 @@ if ($HookName -eq 'before_doing') {
                 # property an error.
                 $nrProp = $taskJson.PSObject.Properties['needs_review']
                 $nrValue = if ($nrProp -and $nrProp.Value -is [bool]) { "$($nrProp.Value)".ToLowerInvariant() } else { '' }
-                $cacheLines += "TASK_NEEDS_REVIEW=$nrValue"
+                $cacheLines += "TASK_NEEDS_REVIEW=" + (ConvertTo-ShSingleQuoted -Value $nrValue)
                 # Identity lines ONLY — overwriting the whole cache here also
                 # strips any inherited TASK_BASE_REF / TASK_DIRTY_BASELINE /
                 # TASK_BASE_REF_TRUSTED from a previous task window.
@@ -1840,11 +1943,10 @@ if ($HookName -eq 'before_doing') {
 
 # Load cached env vars if available (all hooks benefit from this)
 if (Test-Path $EnvCache) {
-    Get-Content $EnvCache -Encoding UTF8 | ForEach-Object {
-        $line = $_.Trim()
-        if ($line -and $line -match '^([^=]+)=(.*)$') {
-            [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
-        }
+    # (D494) Unquote exactly, joining a value the bash twin quoted across
+    # lines; a bare legacy value passes through. Last write wins, as before.
+    foreach ($rec in (Get-EnvCacheRecords -Lines @(Get-Content $EnvCache -Encoding UTF8))) {
+        [System.Environment]::SetEnvironmentVariable($rec.Key, $rec.Value, 'Process')
     }
 }
 
@@ -2147,7 +2249,9 @@ function Invoke-FinalizeBeforeDoing {
         # diff anchor can never disagree. Kept in copilot's base64 env-cache
         # transport (unchanged storage; only the compute point moved).
         $dirtyBaselineB64 = Get-DirtyBaseline -Dir $ProjectDir
-        $newLines = $preserved + "TASK_BASE_REF=$baseRef" + "TASK_BASE_REF_TRUSTED=1" + "TASK_DIRTY_BASELINE=$dirtyBaselineB64"
+        # (D494) Quoted like the bash twin's finalize_before_doing, so both
+        # twins write the same cache; the loader unquotes them exactly.
+        $newLines = $preserved + ("TASK_BASE_REF=" + (ConvertTo-ShSingleQuoted -Value "$baseRef")) + "TASK_BASE_REF_TRUSTED='1'" + ("TASK_DIRTY_BASELINE=" + (ConvertTo-ShSingleQuoted -Value "$dirtyBaselineB64"))
         $newLines | Set-Content -Path $EnvCache -Encoding UTF8
         [System.Environment]::SetEnvironmentVariable('TASK_BASE_REF', $baseRef, 'Process')
         [System.Environment]::SetEnvironmentVariable('TASK_BASE_REF_TRUSTED', '1', 'Process')
@@ -2927,12 +3031,15 @@ function Set-AfterGoalEnv {
 
     if ($null -ne $agEnv -and ($agEnv -is [PSCustomObject])) {
         foreach ($prop in $agEnv.PSObject.Properties) {
+            # (D494) A key that is not a plain variable name is never exported
+            # or written: keys sit outside the quotes in a file bash sources.
+            if (-not (Test-EnvCacheKey -Key $prop.Name)) { continue }
             $val = if ($null -eq $prop.Value) { '' } else { [string]$prop.Value }
             [System.Environment]::SetEnvironmentVariable($prop.Name, $val, 'Process')
             # (W1612) Persist to the env cache so the agent's SEPARATE follow-up
             # PATCH /api/tasks/:goal_id/after_goal process (which does NOT inherit
             # this hook's process env) can read GOAL_* too.
-            Add-Content -Path $EnvCache -Value ("{0}={1}" -f $prop.Name, $val) -Encoding UTF8
+            Add-Content -Path $EnvCache -Value ("{0}={1}" -f $prop.Name, (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value $val))) -Encoding UTF8
         }
     }
 
@@ -2952,7 +3059,7 @@ function Set-AfterGoalEnv {
         }
         if ($null -ne $parentId -and "$parentId") {
             [System.Environment]::SetEnvironmentVariable('GOAL_ID', "$parentId", 'Process')
-            Add-Content -Path $EnvCache -Value ("GOAL_ID={0}" -f "$parentId") -Encoding UTF8
+            Add-Content -Path $EnvCache -Value ("GOAL_ID={0}" -f (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value "$parentId"))) -Encoding UTF8
         }
     }
 }

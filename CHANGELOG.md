@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Server-supplied task values in `.stride-env-cache` are data, never shell code** (D494, a port of stride D280). The claim hook wrote the task's id, identifier, title, status, complexity, priority and `needs_review` into the cache wrapped in single quotes with no escaping, and every later phase sources that file, so a title holding a single quote followed by shell syntax ran as shell code on the agent host in every later hook phase. An apostrophe alone left a quote open that silently dropped every cache line after it, including `TASK_NEEDS_REVIEW` and `TASK_BASE_REF`. The fix is two-sided, as in stride. `hooks/stride-hook.sh` now writes every claim value, every `after_goal` env value and the `GOAL_ID` fallback through a new `sq_escape` (an embedded `'` becomes `'\''`) and writes no `after_goal` key that is not a plain variable name. `hooks/stride-hook.ps1`, which wrote bare `KEY=value` lines, now flattens line terminators with `ConvertTo-FlatEnvValue` and quotes with `ConvertTo-ShSingleQuoted`, byte-equal to `sq_escape`, at the claim, `after_goal`, `GOAL_ID` and base-ref writers. Its bulk loader, now `Get-EnvCacheRecords`, unquotes with `ConvertFrom-ShSingleQuoted`, the exact inverse (never a `Trim`), joins a value the bash twin quoted across lines so a `KEY=value` line inside a quoted title is never read as a record of its own, skips a key that is not a plain variable name, and still reads a bare value from a cache written before this release verbatim. Both twins now read each other's caches identically (the PowerShell writers flatten line breaks to spaces, as in stride), and a cache written by the PowerShell twin now carries the quoted `TASK_STATUS='in_progress'` shape the stop gate looks for. New tests: `hooks/test-stride-hook.sh` Group 48 and `hooks/test-stride-hook.ps1` Group 31 (hostile titles in every phase, apostrophe, empty and newline titles, `after_goal` keys and values, the D280 round-trip set, cross-twin parity in both directions, legacy caches).
+
 ## [2.48.0] - 2026-12-06
 
 ### Changed
