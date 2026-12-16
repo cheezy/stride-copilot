@@ -11411,8 +11411,8 @@ G49PY
   fi
 
   # --- 49n: the docs ---
-  assert_eq "49n: the CHANGELOG under [Unreleased] names W3251 with stride W3188 and W3189" "1" \
-    "$(awk '/^## \[Unreleased\]/{f=1; next} f && /^## \[/{exit} f' "$SCRIPT_DIR/../CHANGELOG.md" | grep -c 'W3251.*W3188.*W3189')"
+  assert_eq "49n: the CHANGELOG between [Unreleased] and [2.49.0] names W3251 with stride W3188 and W3189" "1" \
+    "$(awk '/^## \[Unreleased\]/{f=1; next} f && /^## \[2\.49\.0\]/{exit} f' "$SCRIPT_DIR/../CHANGELOG.md" | grep -c 'W3251.*W3188.*W3189')"
   assert_contains "49n: the README documents the opt-out" "STRIDE_LIVE_REPORTING" "$(cat "$SCRIPT_DIR/../README.md")"
   assert_contains "49n: the README quotes the stop message" "this task is no longer yours - stop and run the next-task step" "$(cat "$SCRIPT_DIR/../README.md")"
   assert_contains "49n: SECURITY.md names what the heartbeat sends" "/api/tasks/<id>/activity" "$(cat "$SCRIPT_DIR/../SECURITY.md" 2>/dev/null)"
