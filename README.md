@@ -308,6 +308,25 @@ When the budget is exceeded, the hook process is killed. To keep the task's diff
 
 If your project's quality gate runs close to the ceiling, either trim the `.stride.md` `## after_doing` section (move slow steps like a full coverage run into CI) or raise the `timeout` values further in a fork of the plugin.
 
+### The claim heartbeat
+
+While you hold a claim, the hook tells Stride the agent is still working (W3251, a port of stride W3188 and W3189). The server shows the agent as alive on the board and extends the claim by 60 minutes on each heartbeat; without it a working agent looks stuck after 30 minutes and can lose a claim it is still working.
+
+- **When.** `hooks/hooks.json` runs `hooks/stride-hook.sh heartbeat` before every tool call and `hooks/stride-hook.sh heartbeat-post` after it. A post goes out at most once a minute: `.stride/.heartbeat-last` holds the time of the last post, and a post is due only when it is more than 60 seconds old.
+- **What.** `POST /api/tasks/<id>/activity` with the body `{"claim_id":<n>,"agent_name":"<agent>","events":[{"step":"heartbeat"}],"client":{"plugin":"stride-copilot","version":"<v>"}}`. Nothing else is sent: never the tool input, never hook output, never task text. Neither phase reads the hook's stdin.
+- **Which claim.** The claim response's `claim_id` is written to `.stride-env-cache` as `TASK_CLAIM_ID`, next to `TASK_ID`, and only when the claim proved the response is its own. An older server sends no `claim_id`, so no heartbeat is sent. Copilot does not put `AGENT_NAME` in the cache, so `agent_name` is normally left out of the body.
+- **Where.** The API URL and token come from `.stride_auth.md` only. The URL must be `https`, or plain `http` to exactly `localhost` or `127.0.0.1`; the token goes to curl on stdin (bash) or to a child process that reads the file itself (PowerShell), never on a command line.
+- **Never in the way.** The post runs in the background with a 2-second limit and the hook always exits 0. Failures go to `.stride/heartbeat.log` (rotated past 64 KiB) as fixed fields only: task id, HTTP status, the client's exit code and a server error code. A 404 (an older server) is logged once.
+- **Between hook commands.** No tool call happens while a `.stride.md` section runs, so the section runner heartbeats between its commands, never before the first, once the last post is over 60 seconds old. It never changes the section's output or exit code. A single command that runs longer than 60 seconds sends nothing until it ends.
+- **The stop message.** A `409` with `claim_released`, `claim_expired` or `not_claim_holder` means the task is no longer yours. On the next tool call the `heartbeat-post` phase prints this fixed text, once, as `additionalContext` (and `systemMessage` for you): `this task is no longer yours - stop and run the next-task step`. Nothing from the server's response is ever added to it, and it carries no decision, so it never blocks the tool call. Any other 409 stops the heartbeat for that claim with no message, and a notice left by an older claim is dropped once the task is claimed again.
+- **Opting out.** Set `STRIDE_LIVE_REPORTING` to `0`, `false`, `off` or `no`, or put a line `live_reporting: off` in `.stride.md` outside a code fence. A stop message already pending is still delivered.
+
+What this runtime cannot promise, as the porting guide asks a port to say:
+
+- **Whether Copilot hands the stop message to the model is unverified.** The `heartbeat-post` phase prints stride's `PostToolUse` JSON, but nothing documents that Copilot passes a `postToolUse` hook's `additionalContext` to the model, and no Copilot CLI was available to check. If it does not, the agent's next Stride API call for the task fails, because the claim is gone.
+- **The heartbeat entries carry no matcher.** The Copilot CLI full-matches a matcher as a regex since v1.0.36, and stride's `*` is not a valid regex, so the entries leave the matcher out, which means every tool. VS Code ignores matchers anyway.
+- **The registration shape is as unverified as the rest of `hooks/hooks.json`** (see its `_comment`): the heartbeat fires only where the existing `Bash` entries fire.
+
 ### Troubleshooting
 
 - **Hooks not firing**: Verify the plugin is installed (`copilot plugin list`) and `hooks.json` is referenced in `plugin.json`
