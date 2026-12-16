@@ -11119,6 +11119,16 @@ G49PY
   g49_reset; rm -f "$G49_D/.stride/.heartbeat-last"
   g49_run "$G49_D"
   assert_eq "49a: a missing stamp is due" "1" "$(g49_wait 1)"
+  # An agent name that could break out of its JSON string is left out, never escaped.
+  for _g49_an in 'x"y' "$(printf 'a%.0s' $(seq 1 256))"; do
+    g49_reset; rm -f "$G49_D/.stride/.heartbeat-last"
+    printf "TASK_ID='4242'\nTASK_CLAIM_ID='777'\nAGENT_NAME='%s'\n" "$_g49_an" > "$G49_D/.stride-env-cache"
+    g49_run "$G49_D"
+    g49_wait 1 > /dev/null
+    assert_eq "49a: an unsafe or over-long agent name (${#_g49_an} chars) is left out of the body" \
+      '{"claim_id":777,"events":[{"step":"heartbeat"}],"client":{"plugin":"stride-copilot","version":"'"$G49_VER"'"}}' \
+      "$(g49_last .body)"
+  done
 
   # --- 49b (matrix row 1): nothing within 60 seconds, one after ---
   g49_reset

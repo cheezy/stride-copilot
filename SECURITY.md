@@ -23,4 +23,4 @@ While a task is claimed, `hooks/stride-hook.sh heartbeat` (before every tool cal
 
 ## Other network calls
 
-The claim's attachment download, the changed-files upload, the Stop gate and the continuous-mode wait script also call the same API URL; the README describes each. Not all of them keep the token off the command line yet: the changed-files upload in `hooks/stride-hook.sh`, the Stop gate in `hooks/stride-stop-gate.sh` and the continuous-mode check in `hooks/stride-continuous.sh` pass it as a curl `-H` argument, so it is visible in the process list while that bounded call runs.
+The claim's attachment download, the changed-files upload, the Stop gate and the continuous-mode wait script also call the same API URL; the README describes each. Not all of them keep the token off the command line yet: the changed-files upload and the `after_goal_status` check in `hooks/stride-hook.sh`, and the Stop gate in `hooks/stride-stop-gate.sh`, pass it as a curl `-H` argument, so it is visible in the process list while that bounded call runs.
