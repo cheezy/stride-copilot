@@ -1,6 +1,6 @@
 # Security Model
 
-This document describes what the **stride-copilot** plugin sends over the network for its claim heartbeat, for a reviewer deciding whether to install it. Every claim is backed by the plugin's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
+This document describes what the **stride-copilot** plugin sends over the network for its claim heartbeat and session signal, for a reviewer deciding whether to install it. Every claim is backed by the plugin's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
 
 ## Trust boundary
 
@@ -20,6 +20,17 @@ While a task is claimed, `hooks/stride-hook.sh heartbeat` (before every tool cal
 - **Local files:** `.stride-env-cache` gains `TASK_CLAIM_ID`, written from the claim's own response. Under `.stride/`: `.heartbeat-last` (a timestamp), `.heartbeat-stopped`, `.heartbeat-notice`, `.heartbeat-404`, and `heartbeat.log`, which holds fixed fields only: task id, HTTP status, the client's exit code and a server error code of `[a-z_]{1,40}`. Never the token, a header or a response body.
 - **What reaches the model:** after a 409 with `claim_released`, `claim_expired` or `not_claim_holder`, the next `heartbeat-post` prints one fixed line, `this task is no longer yours - stop and run the next-task step`, as `additionalContext` and `systemMessage`. Nothing from the server's response is ever added to it, and it carries no decision, so it blocks nothing.
 - **Opt-out:** `STRIDE_LIVE_REPORTING` set to `0`, `false`, `off` or `no`, or a `live_reporting: off` line in `.stride.md` outside a code fence, sends nothing.
+
+## The session signal
+
+While no task is claimed, the same `heartbeat` and `heartbeat-post` phases, and the section runner between a long section's commands, post a session signal at most once a minute (W3263, a port of stride W3261).
+
+- **Request:** `POST /api/agent_sessions/signal` with the heartbeat's headers, hosts, token handling and limits, and the body `{"session_key":"<64 hex>","agent_name":"<agent>","activity":"<after_review|after_goal>","client":{"plugin":"stride-copilot","version":"<v>"}}`; `agent_name` and `activity` are left out when there is none.
+- **Only the SHA-256 of the session id leaves the machine.** `session_key` is the lowercase hex SHA-256 of the hook input's `session_id` (or `CLAUDE_SESSION_ID`); the raw id is never sent and never written to disk. The `Bash` pre and post hooks read `session_id` and nothing else from their input (which also carries the tool input, so possibly a token); the heartbeat phases still never read stdin. Copilot's documented hook payload carries no `session_id`, so without one nothing is sent at all.
+- **Never sent:** the raw session id, the tool input, hook output, task text, file contents or diffs.
+- **Local files:** `.stride/.session-key` (the hash only, written only in a project with a `.stride.md`), `.stride/.heartbeat-completed` (the task id and claim id of the last successful completion), `.stride/.session-signal-last` (a timestamp) and `.stride/.session-signal-404`. Log lines start `signal` and carry fixed fields only; never the key, the token, a header or a response body.
+- **What reaches the model:** nothing. A session signal never prints and never writes a stop notice.
+- **Opt-out:** the heartbeat's opt-outs turn it off too.
 
 ## Other network calls
 

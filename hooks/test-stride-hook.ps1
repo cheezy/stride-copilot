@@ -6000,6 +6000,9 @@ printf '[%s][%s][%s]' "$TASK_TITLE" "$TASK_NEEDS_REVIEW" "$TASK_BASE_REF" > load
 Write-Host ""
 Write-Host "=== Test Group 32: W3251 heartbeat while a task is claimed, and the 409 stop message ==="
 
+# (W3263) A session id in the environment would add session signals to the counts below.
+Remove-Item Env:CLAUDE_SESSION_ID -ErrorAction SilentlyContinue
+
 $g32Dir = Join-Path $TmpDir 'w3251'
 New-Item -ItemType Directory -Force -Path $g32Dir | Out-Null
 $g32Log = Join-Path $g32Dir 'requests.log'
@@ -6335,6 +6338,9 @@ Assert-Eq "32q: a 409 during the hook never fails it" '0' ([string]$g32R.ExitCod
 $null = Wait-G32File (Join-Path $g32D '.stride/.heartbeat-notice')
 $g32R = Invoke-G32 $g32D -Phase 'heartbeat-post'
 Assert-Eq "32q: the next tool call gets the stop message" "$g32StopJson`n" $g32R.Stdout
+# (W3263) The claim above carried a session id and its claim is now stopped,
+# so that heartbeat-post also sent a session signal; let it land before 32r.
+Start-Sleep -Seconds 3
 
 # 32r (row 1): a short hook sends no extra heartbeat.
 Reset-G32
@@ -6357,6 +6363,294 @@ Reset-G32
 
 Stop-Job $g32Job -ErrorAction SilentlyContinue
 Remove-Job $g32Job -Force -ErrorAction SilentlyContinue
+
+# Test Group 33: W3263 -- the session signal between tasks
+# (a port of stride W3261; mirrors stride's PowerShell Group 53)
+# ============================================================
+# Mirrors bash Group 50 against its own HttpListener stand-in, which logs any
+# path. The byte-for-byte comparison with the bash twin is bash 50j; 33a pins
+# the same expected body here.
+Write-Host ""
+Write-Host "=== Test Group 33: W3263 session signal between tasks ==="
+
+Remove-Item Env:CLAUDE_SESSION_ID -ErrorAction SilentlyContinue
+$g33Dir = Join-Path $TmpDir 'w3263'
+New-Item -ItemType Directory -Force -Path $g33Dir | Out-Null
+$g33Log = Join-Path $g33Dir 'requests.log'
+$g33Ctl = Join-Path $g33Dir 'control.txt'
+$g33Token = 'g33_fake_tok_41aa'
+$g33Probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$g33Probe.Start(); $g33Port = $g33Probe.LocalEndpoint.Port; $g33Probe.Stop()
+$g33Api = "http://127.0.0.1:$g33Port"
+Set-Content -LiteralPath $g33Ctl -Value '202 0' -NoNewline
+
+$g33Job = Start-Job -ArgumentList $g33Port, $g33Log, $g33Ctl -ScriptBlock {
+    param($Port, $Log, $Ctl)
+    $l = [System.Net.HttpListener]::new()
+    $l.Prefixes.Add("http://127.0.0.1:$Port/")
+    try {
+        $l.Start()
+        while ($true) {
+            $ctx = $l.GetContext()
+            $req = $ctx.Request
+            $ms = [System.IO.MemoryStream]::new()
+            $req.InputStream.CopyTo($ms)
+            $bytes = $ms.ToArray()
+            $hex = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+            $rec = [ordered]@{ method = $req.HttpMethod; path = $req.Url.AbsolutePath
+                ctype = $req.Headers['Content-Type']; ua = $req.Headers['User-Agent']
+                auth = $req.Headers['Authorization']; body = [Text.Encoding]::UTF8.GetString($bytes); hex = $hex }
+            Add-Content -LiteralPath $Log -Value ($rec | ConvertTo-Json -Compress) -Encoding UTF8
+            # Control: "<status> <sleep seconds> [error code]".
+            $spec = (Get-Content -LiteralPath $Ctl -Raw).Trim() -split '\s+'
+            $status = [int]$spec[0]
+            $sleep = if ($spec.Count -gt 1) { [double]$spec[1] } else { 0 }
+            if ($sleep -gt 0) { Start-Sleep -Milliseconds ([int]($sleep * 1000)) }
+            $out = if ($status -ge 200 -and $status -lt 300) { '{"directive":null}' }
+                   elseif ($spec.Count -gt 2) { '{"error":"' + $spec[2] + '"}' }
+                   else { '{"error":"not_found"}' }
+            $ob = [Text.Encoding]::UTF8.GetBytes($out)
+            try {
+                $ctx.Response.StatusCode = $status
+                $ctx.Response.ContentType = 'application/json'
+                $ctx.Response.OutputStream.Write($ob, 0, $ob.Length)
+                $ctx.Response.OutputStream.Close()
+            } catch { }
+        }
+    } catch { } finally { if ($l.IsListening) { $l.Stop() } }
+}
+$null = Wait-ForListener -Port $g33Port
+
+$g33Ver = ''
+foreach ($l in [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '../plugin.json'))) {
+    if ($l -match '^\s*"version"\s*:\s*"([^"]*)"') { $g33Ver = $Matches[1]; break }
+}
+$g33Sid = 'sess-50-0b7c'
+$g33Sha = [Security.Cryptography.SHA256]::Create()
+$g33Key = -join ($g33Sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($g33Sid)) | ForEach-Object { $_.ToString('x2') })
+$g33Client = '"client":{"plugin":"stride-copilot","version":"' + $g33Ver + '"}'
+$g33Body = '{"session_key":"' + $g33Key + '",' + $g33Client + '}'
+
+function New-G33Project {
+    param([string]$Name, [switch]$Claimed)
+    $d = Join-Path $g33Dir "proj-$Name"
+    if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+    New-Item -ItemType Directory -Force -Path (Join-Path $d '.stride') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $d '.stride.md'), "## before_doing`n``````bash`n```````n")
+    [IO.File]::WriteAllText((Join-Path $d '.stride_auth.md'), "- **API URL:** ``$g33Api```n- **API Token:** ``$g33Token```n")
+    if ($Claimed) {
+        [IO.File]::WriteAllText((Join-Path $d '.stride-env-cache'), "AGENT_NAME='Claude Opus 5.5'`nTASK_ID='4242'`nTASK_IDENTIFIER='W9001'`nTASK_CLAIM_ID='777'`n")
+    }
+    return $d
+}
+# The Bash tool's hook input, the only path that reads session_id.
+function Invoke-G33BashCall {
+    param([string]$Dir, [string]$Sid = $g33Sid)
+    $in = @{ session_id = $Sid; tool_input = @{ command = 'echo hi' } } | ConvertTo-Json -Compress
+    $null = Invoke-HookScript -InputJson $in -Phase 'pre' -ProjectDir $Dir
+}
+function Set-G33Stamp {
+    param([string]$Dir, [string]$Name, [long]$Offset)
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    [IO.File]::WriteAllText((Join-Path $Dir ".stride/$Name"), "$($now + $Offset)`n")
+}
+function Get-G33Count { if (Test-Path -LiteralPath $g33Log) { @(Get-Content -LiteralPath $g33Log).Count } else { 0 } }
+function Wait-G33 {
+    param([int]$N, [int]$Tenths = 60)
+    for ($i = 0; $i -lt $Tenths -and (Get-G33Count) -lt $N; $i++) { Start-Sleep -Milliseconds 100 }
+    return (Get-G33Count)
+}
+function Get-G33Quiet { Start-Sleep -Milliseconds 2500; return (Get-G33Count) }
+function Get-G33All { if (Test-Path -LiteralPath $g33Log) { @(Get-Content -LiteralPath $g33Log | ForEach-Object { $_ | ConvertFrom-Json }) } else { @() } }
+# The last request, or an empty one when none arrived, so a broken hook fails
+# the assertions instead of aborting the group.
+function Get-G33Last {
+    $all = @(Get-G33All)
+    if ($all.Count -gt 0) { return $all[-1] }
+    return [pscustomobject]@{ method = ''; path = ''; ctype = ''; ua = ''; auth = ''; body = ''; hex = '' }
+}
+function Get-G33Paths { ((Get-G33All | Group-Object path | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' ') }
+# A file's text, or nothing when it is missing, so a broken hook fails the
+# assertion instead of aborting the group.
+function Get-G33Text {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path) { return [IO.File]::ReadAllText($Path) }
+    return ''
+}
+# The last body's activity, or nothing when it has none (strict mode refuses
+# a missing property, and a broken hook can post a body without one).
+function Get-G33Activity {
+    $b = [string](Get-G33Last).body
+    if (-not $b) { return '' }
+    $o = $b | ConvertFrom-Json
+    if ($o.PSObject.Properties.Name -contains 'activity') { return [string]$o.activity }
+    return ''
+}
+function Reset-G33 { param([string]$Ctl = '202 0') Remove-Item -Force $g33Log -ErrorAction SilentlyContinue; Set-Content -LiteralPath $g33Ctl -Value $Ctl -NoNewline }
+function Wait-G33LogLine {
+    param([string]$Dir, [string]$Text)
+    $f = Join-Path $Dir '.stride/heartbeat.log'
+    for ($i = 0; $i -lt 80 -and -not ((Test-Path $f) -and ((Get-Content -Raw $f).Contains($Text))); $i++) { Start-Sleep -Milliseconds 100 }
+    return [string](Get-Content -Raw $f -ErrorAction SilentlyContinue)
+}
+
+# 33a (row 0): a signal once a minute with no claim.
+Reset-G33
+$g33D = New-G33Project 'a'
+Invoke-G33BashCall $g33D
+Assert-Eq "33a: the Bash path leaves the SHA-256 of the session id" "$g33Key`n" ([string](Get-G33Text (Join-Path $g33D '.stride/.session-key')))
+$g33R = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+Assert-Eq "33a: the hook exits 0 and prints nothing" '0|' "$($g33R.ExitCode)|$($g33R.Stdout)"
+Assert-Eq "33a: exactly one POST" '1' ([string](Wait-G33 1))
+$g33L = Get-G33Last
+Assert-Eq "33a: POST to /api/agent_sessions/signal" 'POST /api/agent_sessions/signal' "$($g33L.method) $($g33L.path)"
+Assert-Eq "33a: the body is the bash twin's, byte for byte" $g33Body $g33L.body
+Assert-Eq "33a: the token, JSON and the curl-like agent" "Bearer $g33Token|application/json|curl/8.0 (stride-heartbeat)" "$($g33L.auth)|$($g33L.ctype)|$($g33L.ua)"
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+Assert-Eq "33a: nothing more within 60 seconds" '1' ([string](Get-G33Quiet))
+Set-G33Stamp $g33D '.session-signal-last' -61
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+Assert-Eq "33a: over 60 seconds sends again" '2' ([string](Wait-G33 2))
+Assert-Eq "33a: the raw session id is never sent" 'False' ([string]((Get-Content -Raw $g33Log).Contains($g33Sid)))
+
+# 33b (row 1): claim present means no signal.
+Reset-G33
+$g33D = New-G33Project 'b' -Claimed
+Invoke-G33BashCall $g33D
+Set-G33Stamp $g33D '.heartbeat-last' -61
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+$null = Wait-G33 1; Start-Sleep -Seconds 2
+Assert-Eq "33b: a claimed task gets its heartbeat and no signal" '/api/tasks/4242/activity=1' (Get-G33Paths)
+
+# 33c: after_goal and after_review name the activity.
+Reset-G33
+$g33D = New-G33Project 'c' -Claimed
+$g33Back = 'printf ''%s\n'' $(( $(date +%s) - 61 )) > "$CLAUDE_PROJECT_DIR/.stride/.session-signal-last"'
+if ($IsWindows) { $g33Back = '[IO.File]::WriteAllText("$env:CLAUDE_PROJECT_DIR/.stride/.session-signal-last", "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 61)`n")' }
+[IO.File]::WriteAllText((Join-Path $g33D '.stride.md'), "## before_review`n`n``````bash`ntrue`n```````n`n## after_review`n`n``````bash`n$g33Back`ntrue`n```````n`n## after_goal`n`n``````bash`n$g33Back`ntrue`n```````n")
+Set-G33Stamp $g33D '.session-signal-last' -10
+Set-G33Stamp $g33D '.heartbeat-last' -61
+$g33Done = '{"data":{"id":4242,"identifier":"W9001","needs_review":false,"parent_id":11},"hooks":[{"name":"after_doing"},{"name":"before_review"},{"name":"after_goal","env":{"GOAL_ID":"11"}}]}'
+$g33In = @{ session_id = $g33Sid; tool_input = @{ command = "curl -sS -X PATCH $g33Api/api/tasks/4242/complete -d @p.json | tee r.json" }; tool_response = @{ stdout = $g33Done } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g33In -Phase 'post' -ProjectDir $g33D
+Assert-Eq "33c: the completion records its claim as completed" '4242:777' ([string](Get-Content -Raw (Join-Path $g33D '.stride/.heartbeat-completed') -ErrorAction SilentlyContinue)).Trim()
+$null = Wait-G33 1; Start-Sleep -Seconds 2
+Assert-Eq "33c: after_goal sends a signal and no task heartbeat goes out" '/api/agent_sessions/signal=1' (Get-G33Paths)
+Assert-Eq "33c: with the exact after_goal body" ('{"session_key":"' + $g33Key + '","agent_name":"Claude Opus 5.5","activity":"after_goal",' + $g33Client + '}') ([string](Get-G33Last).body)
+Reset-G33
+Set-G33Stamp $g33D '.heartbeat-last' -61
+$g33In = @{ session_id = $g33Sid; tool_input = @{ command = "curl -sS -X PATCH $g33Api/api/tasks/4242/mark_reviewed | tee r.json" }; tool_response = @{ stdout = '{"data":{"id":4242,"identifier":"W9001"},"hooks":[{"name":"after_review"}]}' } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g33In -Phase 'post' -ProjectDir $g33D
+$null = Wait-G33 1; Start-Sleep -Seconds 2
+Assert-Eq "33c: a mark_reviewed after_review section names after_review" '/api/agent_sessions/signal=1 after_review' "$(Get-G33Paths) $(Get-G33Activity)"
+
+# 33d (row 3): each opt-out sends nothing.
+Reset-G33
+$g33D = New-G33Project 'd'
+Invoke-G33BashCall $g33D
+$env:STRIDE_LIVE_REPORTING = 'off'
+try { $null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D } finally { Remove-Item Env:STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue }
+[IO.File]::WriteAllText((Join-Path $g33D '.stride.md'), "live_reporting: off`n`n## before_doing`n``````bash`n```````n")
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+Assert-Eq "33d: STRIDE_LIVE_REPORTING=off and a live_reporting: off line send no signal and stamp nothing" '0|False' "$(Get-G33Quiet)|$(Test-Path (Join-Path $g33D '.stride/.session-signal-last'))"
+
+# 33e (row 2): a hanging server never slows the tool call.
+Reset-G33 '202 5'
+$g33D = New-G33Project 'e'
+Invoke-G33BashCall $g33D
+$g33Sw = [Diagnostics.Stopwatch]::StartNew()
+$g33R = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+$g33Sw.Stop()
+Assert-Eq "33e: exit 0 and returns before the server answers ($($g33Sw.ElapsedMilliseconds) ms)" '0|True' "$($g33R.ExitCode)|$($g33Sw.ElapsedMilliseconds -lt 5000)"
+Assert-Contains "33e: the timeout is logged" 'signal http=000 error=timeout' (Wait-G33LogLine $g33D 'error=timeout')
+Start-Sleep -Seconds 5
+
+# 33f: a 404 from an older server is logged once.
+Reset-G33 '404 0'
+$g33D = New-G33Project 'f'
+Invoke-G33BashCall $g33D
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D; $null = Wait-G33 1; Start-Sleep -Seconds 2
+Remove-Item -Force (Join-Path $g33D '.stride/.session-signal-last')
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D; $null = Wait-G33 2; Start-Sleep -Seconds 2
+Assert-Eq "33f: two signals, one 404 line" '2|1' "$(Get-G33Count)|$(@(Get-Content (Join-Path $g33D '.stride/heartbeat.log') | Where-Object { $_ -match 'signal http=404' }).Count)"
+
+# 33g: 429s are logged and never fatal.
+foreach ($g33C in @('too_many_sessions', 'rate_limited')) {
+    Reset-G33 "429 0 $g33C"
+    $g33D = New-G33Project "g-$g33C"
+    Invoke-G33BashCall $g33D
+    $g33R = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+    Assert-Contains "33g: a 429 $g33C is logged with its code" "signal http=429 error=$g33C" (Wait-G33LogLine $g33D "error=$g33C")
+    $g33R = Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g33D
+    Assert-Eq "33g: exit 0, no stop notice and no stop message" '0|False|' "$($g33R.ExitCode)|$(Test-Path (Join-Path $g33D '.stride/.heartbeat-notice'))|$($g33R.Stdout)"
+}
+
+# 33h (row 5): the heartbeat path still never reads stdin.
+Reset-G33
+$g33D = New-G33Project 'h'
+$null = Invoke-HookScript -InputJson '{"session_id":"stdin-only-id","tool_input":{"command":"x"}}' -Phase 'heartbeat' -ProjectDir $g33D
+Assert-Eq "33h: a session id offered on the heartbeat's stdin is never read" '0|False' "$(Get-G33Quiet)|$(Test-Path (Join-Path $g33D '.stride/.session-key'))"
+$g33Src = Get-Content -LiteralPath $HookScript
+$g33Disp = ($g33Src | Select-String -SimpleMatch "if (`$Phase -eq 'session-signal-send') {" | Select-Object -First 1).LineNumber
+$g33Read = ($g33Src | Select-String -SimpleMatch '$Input = @($input)' | Select-Object -First 1).LineNumber
+Assert-Eq "33h: the session-signal dispatch sits above the only stdin read" 'True' ([string]($g33Disp -gt 0 -and $g33Disp -lt $g33Read))
+
+# 33i (row 4): a completed task kept for after_goal sends a signal, no stop message.
+Reset-G33 '409 0 claim_released'
+$g33D = New-G33Project 'i' -Claimed
+Invoke-G33BashCall $g33D
+[IO.File]::WriteAllText((Join-Path $g33D '.stride/.heartbeat-completed'), "4242:777`n")
+Set-G33Stamp $g33D '.heartbeat-last' -61
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+$null = Wait-G33 1; Start-Sleep -Seconds 2
+$g33R = Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g33D
+Assert-Eq "33i: a completed claim gets a signal, not a heartbeat" '/api/agent_sessions/signal=1' (Get-G33Paths)
+Assert-Eq "33i: no stop notice and no stop message" 'False|' "$(Test-Path (Join-Path $g33D '.stride/.heartbeat-notice'))|$($g33R.Stdout)"
+$g33D2 = New-G33Project 'i2' -Claimed
+$g33In = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X PATCH $g33Api/api/tasks/4242/complete -d @p.json | tee r.json" }; tool_response = @{ stdout = '{"error":"validation_failed"}' } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g33In -Phase 'post' -ProjectDir $g33D2
+Assert-Eq "33i: a 422 completion leaves no completed marker" 'False' ([string](Test-Path (Join-Path $g33D2 '.stride/.heartbeat-completed')))
+
+# 33k: where the session key comes from.
+Reset-G33
+$g33D = New-G33Project 'k'
+$env:CLAUDE_SESSION_ID = $g33Sid
+try { $null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D } finally { Remove-Item Env:CLAUDE_SESSION_ID -ErrorAction SilentlyContinue }
+$null = Wait-G33 1
+Assert-Contains "33k: with no key file, CLAUDE_SESSION_ID is hashed" ('"session_key":"' + $g33Key + '"') ([string](Get-G33Last).body)
+Reset-G33
+Remove-Item -Force (Join-Path $g33D '.stride/.session-signal-last')
+Invoke-G33BashCall $g33D 'has space'
+$null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+Assert-Eq "33k: an unsafe id gives no key and no signal" '0|False' "$(Get-G33Quiet)|$(Test-Path (Join-Path $g33D '.stride/.session-key'))"
+$g33In = @{ session_id = $g33Sid; agent_id = 'sub-agent-1'; tool_input = @{ command = 'echo hi' } } | ConvertTo-Json -Compress
+$null = Invoke-HookScript -InputJson $g33In -Phase 'pre' -ProjectDir $g33D
+Assert-Eq "33k: a subagent's tool call keeps its parent's key" "$g33Key`n" ([string](Get-G33Text (Join-Path $g33D '.stride/.session-key')))
+# Copilot's documented payload: no session_id, or only a camelCase sessionId.
+foreach ($g33In in @('{"toolName":"bash","tool_input":{"command":"echo hi"}}', ('{"sessionId":"' + $g33Sid + '","tool_input":{"command":"echo hi"}}'))) {
+    Reset-G33
+    $g33D = New-G33Project 'k-copilot'
+    $null = Invoke-HookScript -InputJson $g33In -Phase 'pre' -ProjectDir $g33D
+    $null = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+    Assert-Eq "33k: a Copilot input with no session_id writes no key and sends nothing" '0|False' "$(Get-G33Quiet)|$(Test-Path (Join-Path $g33D '.stride/.session-key'))"
+}
+$g33D = New-G33Project 'k-nostride'
+Remove-Item -Recurse -Force (Join-Path $g33D '.stride'); Remove-Item -Force (Join-Path $g33D '.stride.md')
+Invoke-G33BashCall $g33D
+Assert-Eq "33k: outside a Stride project (no .stride.md) a shell call leaves no .stride/" 'False' ([string](Test-Path (Join-Path $g33D '.stride')))
+
+# 33l: Pull the Rug -- the token revoked between tasks.
+Reset-G33 '401 0 unauthorized'
+$g33D = New-G33Project 'l'
+Invoke-G33BashCall $g33D
+$g33R = Invoke-HookScript -InputJson '' -Phase 'heartbeat' -ProjectDir $g33D
+Assert-Contains "33l: a 401 is logged and never fatal" 'signal http=401 error=unauthorized' (Wait-G33LogLine $g33D 'http=401')
+Assert-Eq "33l: the hook still exits 0 quietly" '0|' "$($g33R.ExitCode)|$($g33R.Stdout)"
+Reset-G33
+
+Stop-Job $g33Job -ErrorAction SilentlyContinue
+Remove-Job $g33Job -Force -ErrorAction SilentlyContinue
+
 
 # ============================================================
 # Summary

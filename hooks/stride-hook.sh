@@ -64,17 +64,31 @@ fi
 # `INPUT=$(cat)` far below.
 #
 # What it does, in order, each step cheap enough to run on every tool call:
-#   1. No .stride.md, no .stride-env-cache, or STRIDE_LIVE_REPORTING off: exit.
-#   2. The last post (.stride/.heartbeat-last) is 60 s old or less: exit.
-#   3. The cache names no task with a TASK_CLAIM_ID: exit. An older server's
-#      claim response carries no claim_id, so it never gets one.
-#   4. A 409 already stopped this task:claim pair: exit until the next claim.
-#   5. A `live_reporting: off` line in .stride.md: exit.
-#   6. No usable API URL and token in .stride_auth.md: exit. Only that file is
+#   1. No .stride.md, or STRIDE_LIVE_REPORTING off: exit.
+#   2. Both stamps (.stride/.heartbeat-last and, W3261,
+#      .stride/.session-signal-last) are 60 s old or less: exit.
+#   3. Decide whether a claim is held (W3261, the no-claim rule): the env
+#      cache names a numeric task with a TASK_CLAIM_ID, a 409 has not stopped
+#      that task:claim pair (.stride/.heartbeat-stopped), and no successful
+#      completion recorded it (.stride/.heartbeat-completed). An older
+#      server's claim response carries no claim_id, so it never holds one.
+#   4. A `live_reporting: off` line in .stride.md: exit.
+#   5. No usable API URL and token in .stride_auth.md: exit. Only that file is
 #      read, never the tool input and never a URL from task content.
-#   7. Write the new stamp, then post in the background with a 2-second curl
-#      timeout and exit 0. A failed or slow post is logged to
-#      .stride/heartbeat.log; it never fails or delays the tool call.
+#   6. Claim held: when .heartbeat-last is due, write the new stamp, then post
+#      the task heartbeat in the background with a 2-second curl timeout.
+#   7. (W3261) No claim: when .session-signal-last is due and a session key
+#      exists, write that stamp, then post POST /api/agent_sessions/signal the
+#      same way. The key is the SHA-256 hex of the runtime session id, taken
+#      from CLAUDE_SESSION_ID or from .stride/.session-key, which the
+#      stdin-reading Bash path writes from the hook input's session_id; the
+#      raw id never leaves the machine. Copilot's documented hook payload
+#      carries no session_id today, so without one no key exists and the
+#      signal stays dormant (W3263, a port of stride W3261).
+#      The activity (after_review or after_goal) is named only by the
+#      in-process call run_stride_section makes between section commands.
+#   A failed or slow post is logged to .stride/heartbeat.log; it never fails
+#   or delays the tool call.
 #
 # stride-hook.ps1 carries the same path, and both send the same request bytes:
 # method, path, Content-Type, User-Agent, Authorization and body.
@@ -355,52 +369,197 @@ stride_heartbeat_send() {
   return 0
 }
 
+# (W3261) SHA-256 of a string as 64 lowercase hex characters, or empty when no
+# tool exists. The string reaches the tool on stdin, never in its argv.
+stride_sha256_text() {
+  local _out=""
+  if command -v shasum > /dev/null 2>&1; then
+    _out=$(printf '%s' "$1" | shasum -a 256 2>/dev/null) || _out=""
+  elif command -v sha256sum > /dev/null 2>&1; then
+    _out=$(printf '%s' "$1" | sha256sum 2>/dev/null) || _out=""
+  elif command -v openssl > /dev/null 2>&1; then
+    _out=$(printf '%s' "$1" | openssl dgst -sha256 -r 2>/dev/null) || _out=""
+  fi
+  _out="${_out%%[!0-9a-fA-F]*}"
+  [ "${#_out}" -eq 64 ] || return 0
+  printf '%s' "$_out" | tr 'A-F' 'a-f'
+}
+
+# (W3261) True when a runtime session id is safe to hash: 1 to 64 characters
+# of [A-Za-z0-9_.:-], the loop-state charset.
+stride_session_id_ok() {
+  [ -n "${1:-}" ] || return 1
+  [ "${#1}" -le 64 ] || return 1
+  case "$1" in
+    *[!A-Za-z0-9_.:-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# (W3261) The session key: the SHA-256 hex of the runtime session id, never the
+# id itself. CLAUDE_SESSION_ID wins, because it belongs to this process; else
+# the hash the stdin-reading Bash path left in .stride/.session-key. This path
+# never reads the hook input, so it cannot read .session_id itself.
+stride_session_key() {
+  local _key="" _file="$PROJECT_DIR/.stride/.session-key"
+  if stride_session_id_ok "${CLAUDE_SESSION_ID:-}"; then
+    _key=$(stride_sha256_text "$CLAUDE_SESSION_ID")
+  elif [ -f "$_file" ]; then
+    { IFS= read -r _key < "$_file"; } 2>/dev/null || :
+    _key=${_key%$'\r'}
+  fi
+  case "$_key" in
+    *[!0-9a-f]*) return 0 ;;
+  esac
+  [ "${#_key}" -eq 64 ] || return 0
+  printf '%s' "$_key"
+}
+
+# (W3261) The session-signal body: compact JSON in a fixed key order, built by
+# hand as stride_heartbeat_body is, so the PowerShell twin sends the same bytes.
+stride_session_signal_body() {
+  local _key="$1" _agent="$2" _activity="$3" _ver="$4" _body
+  _body="{\"session_key\":\"$_key\""
+  case "$_agent" in
+    '' | *[!A-Za-z0-9\ ._:\(\)/+-]*) : ;;
+    *) [ "${#_agent}" -le 255 ] && _body="$_body,\"agent_name\":\"$_agent\"" ;;
+  esac
+  case "$_activity" in
+    after_review | after_goal) _body="$_body,\"activity\":\"$_activity\"" ;;
+  esac
+  [ -n "$_ver" ] && _body="$_body,\"client\":{\"plugin\":\"stride-copilot\",\"version\":\"$_ver\"}"
+  printf '%s}' "$_body"
+}
+
+# (W3261) The session signal itself, run in the background. Same curl, the
+# same User-Agent and the token on stdin, as stride_heartbeat_send. It never
+# writes a stop notice and never stops anything: a session has no claim to lose.
+stride_session_signal_send() {
+  local _body="$1" _url="$2" _tok="$3"
+  local _dir="$PROJECT_DIR/.stride" _resp _code _rc _err
+  command -v curl > /dev/null 2>&1 || { stride_heartbeat_log "signal error=curl_missing"; return 0; }
+  _resp=$(umask 077 && mktemp "$_dir/.heartbeat-resp.XXXXXX" 2>/dev/null) || return 0
+  _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
+    --connect-timeout 2 --max-time 2 -X POST -A "$STRIDE_HEARTBEAT_UA" \
+    -H 'Content-Type: application/json' -H @- --data-binary "$_body" \
+    -o "$_resp" -w '%{http_code}' "$_url/api/agent_sessions/signal" 2>/dev/null)
+  _rc=$?
+  case "$_code" in
+    [0-9][0-9][0-9]) : ;;
+    *) _code=000 ;;
+  esac
+  _err=$(grep -oE '"error"[[:space:]]*:[[:space:]]*"[a-z_]{1,40}"' "$_resp" 2>/dev/null | head -n 1 | sed 's/.*"\([a-z_]*\)"$/\1/')
+  case "$_code" in
+    2[0-9][0-9])
+      rm -f "$_dir/.session-signal-404" 2>/dev/null
+      grep -qE '"directive"[[:space:]]*:[[:space:]]*null' "$_resp" 2>/dev/null \
+        || stride_heartbeat_log "signal http=$_code directive_ignored"
+      ;;
+    404)
+      # An older server has no signal route: say so once, not every minute.
+      if [ ! -f "$_dir/.session-signal-404" ]; then
+        # Through a temp file and a rename, so a planted symlink is replaced,
+        # never followed.
+        stride_heartbeat_stamp "$_dir/.session-signal-404" 1 || :
+        stride_heartbeat_log "signal http=404 error=${_err:-not_found} (logged once)"
+      fi
+      ;;
+    *)
+      stride_heartbeat_log "signal http=$_code curl_exit=$_rc${_err:+ error=$_err}"
+      ;;
+  esac
+  rm -f "$_resp" 2>/dev/null
+  return 0
+}
+
+# (W3261) Writes $2 to the stamp file $1 through a temp file and a rename.
+# Fails (1) when it cannot, so the caller sends nothing.
+stride_heartbeat_stamp() {
+  local _tmp
+  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 1
+  _tmp=$(mktemp "$1.XXXXXX" 2>/dev/null) || return 1
+  if ! printf '%s\n' "$2" > "$_tmp" 2>/dev/null || ! mv -f "$_tmp" "$1" 2>/dev/null; then
+    rm -f "$_tmp" 2>/dev/null
+    return 1
+  fi
+  return 0
+}
+
+# $1, optional, is the hook section running now. Only run_stride_section passes
+# it, in-process; the `heartbeat` phases pass none, so an inherited HOOK_NAME
+# can never name an activity.
 stride_heartbeat_main() {
-  local _dir="$PROJECT_DIR/.stride" _stamp _now _out _rest _tid _cid _agent
-  local _stopped="" _url _tok _tmp _body
+  local _dir="$PROJECT_DIR/.stride" _stamp _sstamp _now _out="" _rest _tid="" _cid="" _agent=""
+  local _stopped="" _done="" _url _tok _body _key _activity="" _claimed=false
   [ -f "$STRIDE_MD" ] || return 0
-  [ -f "$ENV_CACHE" ] || return 0
   stride_live_reporting_env_off && return 0
   _stamp="$_dir/.heartbeat-last"
+  _sstamp="$_dir/.session-signal-last"
   _now=$(date +%s 2>/dev/null)
   case "$_now" in
     '' | *[!0-9]*) return 0 ;;
   esac
-  stride_heartbeat_due "$_stamp" "$_now" || return 0
+  # Neither post is due: exit before reading anything else.
+  stride_heartbeat_due "$_stamp" "$_now" || stride_heartbeat_due "$_sstamp" "$_now" || return 0
 
-  _out=$(stride_heartbeat_read_cache) || return 0
-  _tid=${_out%%$'\n'*}
-  _rest=${_out#*$'\n'}
-  _cid=${_rest%%$'\n'*}
-  _agent=${_rest#*$'\n'}
-  _agent=${_agent%%$'\n'*}
-  case "$_tid" in '' | *[!0-9]*) return 0 ;; esac
-  case "$_cid" in '' | *[!0-9]*) return 0 ;; esac
-  [ "${#_tid}" -le 18 ] && [ "${#_cid}" -le 18 ] || return 0
-
-  if [ -f "$_dir/.heartbeat-stopped" ]; then
-    { IFS= read -r _stopped < "$_dir/.heartbeat-stopped"; } 2>/dev/null || :
-    [ "$_stopped" = "$_tid:$_cid" ] && return 0
+  if [ -f "$ENV_CACHE" ]; then
+    _out=$(stride_heartbeat_read_cache) || _out=""
+    _tid=${_out%%$'\n'*}
+    _rest=${_out#*$'\n'}
+    _cid=${_rest%%$'\n'*}
+    _agent=${_rest#*$'\n'}
+    _agent=${_agent%%$'\n'*}
   fi
-  stride_live_reporting_file_off && return 0
+  # (W3261) The no-claim rule: a claim is held only while the cache names a
+  # numeric task:claim pair that no 409 stopped and no successful completion
+  # recorded in .stride/.heartbeat-completed.
+  case "$_tid:$_cid" in
+    *[!0-9:]* | :* | *:) : ;;
+    *)
+      if [ "${#_tid}" -le 18 ] && [ "${#_cid}" -le 18 ]; then
+        _claimed=true
+        if [ -f "$_dir/.heartbeat-stopped" ]; then
+          { IFS= read -r _stopped < "$_dir/.heartbeat-stopped"; } 2>/dev/null || :
+          [ "$_stopped" = "$_tid:$_cid" ] && _claimed=false
+        fi
+        if [ -f "$_dir/.heartbeat-completed" ]; then
+          { IFS= read -r _done < "$_dir/.heartbeat-completed"; } 2>/dev/null || :
+          [ "$_done" = "$_tid:$_cid" ] && _claimed=false
+        fi
+      fi
+      ;;
+  esac
 
-  _url=$(stride_heartbeat_auth_url)
-  _tok=$(stride_heartbeat_auth_token)
-  [ -n "$_url" ] && [ -n "$_tok" ] || return 0
-
-  # Stamp BEFORE sending, and send nothing when the stamp cannot be written:
-  # an unwritable .stride/ must not turn into a post on every tool call.
-  mkdir -p "$_dir" 2>/dev/null || return 0
-  _tmp=$(mktemp "$_dir/.heartbeat-last.XXXXXX" 2>/dev/null) || return 0
-  if ! printf '%s\n' "$_now" > "$_tmp" 2>/dev/null || ! mv -f "$_tmp" "$_stamp" 2>/dev/null; then
-    rm -f "$_tmp" 2>/dev/null
+  if [ "$_claimed" = "true" ]; then
+    stride_heartbeat_due "$_stamp" "$_now" || return 0
+    stride_live_reporting_file_off && return 0
+    _url=$(stride_heartbeat_auth_url)
+    _tok=$(stride_heartbeat_auth_token)
+    [ -n "$_url" ] && [ -n "$_tok" ] || return 0
+    # Stamp BEFORE sending, and send nothing when the stamp cannot be written:
+    # an unwritable .stride/ must not turn into a post on every tool call.
+    stride_heartbeat_stamp "$_stamp" "$_now" || return 0
+    _body=$(stride_heartbeat_body "$_cid" "$_agent" "$(stride_plugin_version)")
+    # Every fd redirected: a child holding the caller's stdout would make Copilot
+    # (or a test's $(...)) wait for the post after all.
+    ( stride_heartbeat_send "$_tid" "$_cid" "$_body" "$_url" "$_tok" ) < /dev/null > /dev/null 2>&1 &
     return 0
   fi
 
-  _body=$(stride_heartbeat_body "$_cid" "$_agent" "$(stride_plugin_version)")
-  # Every fd redirected: a child holding the caller's stdout would make Copilot
-  # (or a test's $(...)) wait for the post after all.
-  ( stride_heartbeat_send "$_tid" "$_cid" "$_body" "$_url" "$_tok" ) < /dev/null > /dev/null 2>&1 &
+  # (W3261) No claim: the session signal, at most once a minute.
+  stride_heartbeat_due "$_sstamp" "$_now" || return 0
+  stride_live_reporting_file_off && return 0
+  _url=$(stride_heartbeat_auth_url)
+  _tok=$(stride_heartbeat_auth_token)
+  [ -n "$_url" ] && [ -n "$_tok" ] || return 0
+  _key=$(stride_session_key)
+  [ -n "$_key" ] || return 0
+  case "${1:-}" in
+    after_review | after_goal) _activity="$1" ;;
+  esac
+  stride_heartbeat_stamp "$_sstamp" "$_now" || return 0
+  _body=$(stride_session_signal_body "$_key" "$_agent" "$_activity" "$(stride_plugin_version)")
+  ( stride_session_signal_send "$_body" "$_url" "$_tok" ) < /dev/null > /dev/null 2>&1 &
   return 0
 }
 
@@ -1318,9 +1477,10 @@ run_stride_section() {
     # commands -- never before the first -- the heartbeat posts when one is
     # due by the 60-second rule. It never reads stdin or prints, and it never
     # changes the section's output or exit code; a 409 here is delivered on
-    # the next tool call.
+    # the next tool call. (W3263, a port of stride W3261) It passes the section
+    # as the activity, which only a session signal sends.
     if [ "$_cmd_index" -gt 0 ]; then
-      stride_heartbeat_main < /dev/null > /dev/null 2>&1 || :
+      stride_heartbeat_main "$_section" < /dev/null > /dev/null 2>&1 || :
     fi
     _cmd_stdout_file=$(mktemp)
     _cmd_stderr_file=$(mktemp)
@@ -1701,6 +1861,71 @@ write_loop_state() {
   return 0
 }
 
+# (W3263, a port of stride W3261) Writes the SHA-256 hex of this session's id to .stride/.session-key,
+# so the heartbeat path (which never reads stdin) can send the session signal.
+# Only .session_id is read out of $INPUT, which also carries the tool input and
+# so possibly a token; agent_id is never read, so a subagent's tool call keeps
+# its parent's key and never becomes a session of its own. Only the hash is
+# stored. Best-effort and silent.
+write_session_key() {
+  local _sid="" _key _file="$PROJECT_DIR/.stride/.session-key" _old="" _tmp _rest
+  # Only in a Stride project: a shell call elsewhere leaves no .stride/.
+  [ -f "$PROJECT_DIR/.stride.md" ] || return 0
+  if [ "${HAS_JQ:-false}" = "true" ]; then
+    _sid=$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null || echo "")
+  else
+    _rest="${INPUT#*\"session_id\"}"
+    if [ "$_rest" != "$INPUT" ]; then
+      _rest="${_rest#*:}"
+      _rest="${_rest#*\"}"
+      _sid="${_rest%%\"*}"
+    fi
+  fi
+  [ -n "$_sid" ] || _sid="${CLAUDE_SESSION_ID:-}"
+  stride_session_id_ok "$_sid" || return 0
+  _key=$(stride_sha256_text "$_sid")
+  [ "${#_key}" -eq 64 ] || return 0
+  if [ -f "$_file" ]; then
+    { IFS= read -r _old < "$_file"; } 2>/dev/null || :
+    [ "$_old" = "$_key" ] && return 0
+  fi
+  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
+  _tmp=$(mktemp "$_file.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s\n' "$_key" > "$_tmp" 2>/dev/null; then
+    mv -f "$_tmp" "$_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+  else
+    rm -f "$_tmp" 2>/dev/null
+  fi
+  return 0
+}
+
+# (W3263, a port of stride W3261) Records the env cache's task:claim pair in .stride/.heartbeat-completed
+# once a completion has succeeded ($1 is the success payload). The heartbeat
+# then treats that pair as no claim, so the cache kept for after_goal sends a
+# session signal rather than a task heartbeat whose 409 would print the stop
+# message. The next claim writes a new claim id, so the marker stops matching.
+record_completed_claim() {
+  local _out _tid _rest _cid _id _tmp _file="$PROJECT_DIR/.stride/.heartbeat-completed"
+  [ -f "$ENV_CACHE" ] || return 0
+  _out=$(stride_heartbeat_read_cache) || return 0
+  _tid=${_out%%$'\n'*}
+  _rest=${_out#*$'\n'}
+  _cid=${_rest%%$'\n'*}
+  case "$_tid:$_cid" in
+    *[!0-9:]* | :* | *:) return 0 ;;
+  esac
+  _id=$(printf '%s' "${1:-}" | jq -r '.data.id // empty | tostring' 2>/dev/null || echo "")
+  [ "$_id" = "$_tid" ] || return 0
+  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
+  _tmp=$(mktemp "$_file.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s:%s\n' "$_tid" "$_cid" > "$_tmp" 2>/dev/null; then
+    mv -f "$_tmp" "$_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+  else
+    rm -f "$_tmp" 2>/dev/null
+  fi
+  return 0
+}
+
 # Self-gates on before_review — the hook that fires AFTER a /complete succeeds.
 # Never writes to stdout: this script emits exactly one JSON document, so every
 # diagnostic here goes to stderr.
@@ -1750,6 +1975,9 @@ record_loop_state_for_completion() {
     fi
   fi
 
+  # (W3263, a port of stride W3261) A successful completion: this claim is
+  # no longer held.
+  [ -n "$_src" ] && record_completed_claim "$_src"
   if [ -z "$_src" ]; then
     # A 422 legitimately records nothing, and announcing every failed
     # completion would be noise. An UNPARSABLE body is the different case: the
@@ -3234,6 +3462,8 @@ else
 fi
 
 [ -n "$COMMAND" ] || exit 0
+# (W3263) Before either phase's guard, so both pre and post refresh the key.
+write_session_key
 
 # --- The stdout-preservation guard (W2182) --------------------------------
 # Placed BEFORE the routing case on purpose. Routing only maps `pre` +

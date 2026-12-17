@@ -11007,6 +11007,9 @@ fi
 echo ""
 echo "=== Test Group 49: W3251 heartbeat while a task is claimed, and the 409 stop message ==="
 
+# (W3263) A session id in the environment would add session signals to the counts below.
+unset CLAUDE_SESSION_ID
+
 G49_DIR="$TMPDIR_TEST/w3251"
 G49_TOKEN="g49_fake_tok_5d1e"
 G49_SRV_PID=""
@@ -11393,8 +11396,8 @@ G49PY
       -e 's#^\# The plugin version from \.claude-plugin/plugin\.json beside this script, or$#\# The plugin version from plugin.json at the plugin root (one level above hooks/), or#' \
       -e 's#_dir/\.\./\.claude-plugin/plugin\.json#_dir/../plugin.json#' \
       -e 's#\\"plugin\\":\\"stride\\"#\\"plugin\\":\\"stride-copilot\\"#' \
-      -e 's#would make Claude$#would make Copilot#' -e 's#^  \# Code (or a test#  \# (or a test#')
-    assert_eq "49m: the heartbeat block is stride's, but for the manifest path and plugin name" \
+      -e 's#would make Claude$#would make Copilot#' -e 's#^\( *\)\# Code (or a test#\1\# (or a test#')
+    assert_eq "49m: the heartbeat and session-signal block is stride's (W3188/W3189/W3261), but for the manifest path and plugin name" \
       "same" "$([ -n "$G49_MINE" ] && [ "$G49_MINE" = "$G49_THEIRS" ] && echo same || echo differs)"
     g49_reset; rm -f "$G49_P/.stride/.heartbeat-last"
     (CLAUDE_PROJECT_DIR="$G49_P" bash "$G49_REF" heartbeat < /dev/null > /dev/null 2>&1); g49_wait 1 > /dev/null
@@ -11438,6 +11441,426 @@ G49PY
   kill "$G49_SRV_PID" 2>/dev/null || :
   wait "$G49_SRV_PID" 2>/dev/null || :
 fi
+
+# ============================================================
+# Test Group 50: W3263 -- the session signal between tasks
+# (a port of stride W3261)
+# ============================================================
+# While no task is claimed, the heartbeat phases post
+# POST /api/agent_sessions/signal at most once a minute, carrying the SHA-256
+# of the session id (never the id), the agent name, the activity and the
+# client. The key reaches the heartbeat path through .stride/.session-key,
+# which the stdin-reading Bash pre/post path writes from the hook input's
+# `session_id`. Copilot's documented payload carries none, so 50k also pins
+# the dormant case. Driven against Group 49's stand-in API.
+echo ""
+echo "=== Test Group 50: W3263 session signal between tasks ==="
+
+unset CLAUDE_SESSION_ID
+G50_DIR="$TMPDIR_TEST/w3263"
+mkdir -p "$G50_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G49_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 50: python3, curl, jq or Group 49's stand-in server missing"
+else
+  G49_SRV="$G50_DIR/srv"
+  G49_LOG="$G50_DIR/requests.log"
+  mkdir -p "$G49_SRV/api/tasks/4242" "$G49_SRV/api/agent_sessions"
+  python3 "$G49_DIR/srv.py" "$G49_SRV" "$G50_DIR/port" "$G49_LOG" > /dev/null 2>&1 &
+  G50_SRV_PID=$!
+  for _g50_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G50_DIR/port" ] && break
+    sleep 0.25
+  done
+  G49_API="http://127.0.0.1:$(cat "$G50_DIR/port" 2>/dev/null)"
+  G49_ACT="$G49_SRV/api/tasks/4242/activity"
+  G50_SIG="$G49_SRV/api/agent_sessions/signal"
+  G50_SID="sess-50-0b7c"
+  g50_sha() { printf '%s' "$1" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
+  G50_KEY=$(g50_sha "$G50_SID")
+  G50_CLIENT='"client":{"plugin":"stride-copilot","version":"'"$G49_VER"'"}'
+  G50_BODY='{"session_key":"'"$G50_KEY"'",'"$G50_CLIENT"'}'
+  G50_BODY_AGENT='{"session_key":"'"$G50_KEY"'","agent_name":"Claude Opus 5.5",'"$G50_CLIENT"'}'
+
+  g50_reset() { g49_reset; rm -f "$G50_SIG".status "$G50_SIG".sleep "$G50_SIG".body; }
+  # g50_proj <name> -> a project with no claimed task and no session key yet.
+  g50_proj() {
+    local _d
+    _d=$(g49_proj "50-$1")
+    rm -f "$_d/.stride-env-cache"
+    printf '%s' "$_d"
+  }
+  # g50_bash_call <project> <phase> [session id] -- a Bash tool call's hook
+  # input, the only path that reads .session_id.
+  g50_bash_call() {
+    jq -nc --arg s "${3:-$G50_SID}" '{session_id:$s,tool_input:{command:"echo hi"}}' \
+      | CLAUDE_PROJECT_DIR="$1" bash "$HOOK_SCRIPT" "$2" > /dev/null 2>&1
+  }
+  # g50_post_api <project> <endpoint> <response json> -- the PostToolUse of a
+  # completion or mark_reviewed curl.
+  g50_post_api() {
+    jq -nc --arg s "$G50_SID" --arg c "curl -sS -X PATCH $G49_API/api/tasks/4242/$2 -d @p.json | tee r.json" \
+      --arg r "$3" '{session_id:$s,tool_input:{command:$c},tool_response:{stdout:$r}}' \
+      | CLAUDE_PROJECT_DIR="$1" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  }
+  g50_sstamp() { printf '%s\n' "$(( $(date +%s) + $2 ))" > "$1/.stride/.session-signal-last"; }
+  g50_paths() { [ -f "$G49_LOG" ] && jq -r .path "$G49_LOG" | sort | uniq -c | awk '{print $2"="$1}' | tr '\n' ' '; }
+  g50_logwait() { # <file> <text>
+    local _i=0
+    while ! grep -qF "$2" "$1" 2>/dev/null && [ "$_i" -lt 40 ]; do sleep 0.1; _i=$((_i + 1)); done
+    cat "$1" 2>/dev/null
+  }
+
+  # --- 50a (matrix row 0): a signal once a minute with no claim ---
+  g50_reset
+  G50_D=$(g50_proj a)
+  g50_bash_call "$G50_D" pre
+  assert_eq "50a: the Bash path leaves the SHA-256 of the session id" "$G50_KEY" \
+    "$(cat "$G50_D/.stride/.session-key" 2>/dev/null)"
+  assert_eq "50a: and the Bash call itself sends nothing" "0" "$(g49_quiet)"
+  g49_run "$G50_D"
+  assert_eq "50a: the hook exits 0 and prints nothing" "0|" "$G49_RC|$G49_OUT"
+  assert_eq "50a: exactly one POST" "1" "$(g49_wait 1)"
+  assert_eq "50a: POST to /api/agent_sessions/signal" "POST /api/agent_sessions/signal" \
+    "$(g49_last '.method + " " + .path')"
+  assert_eq "50a: the exact body" "$G50_BODY" "$(g49_last .body)"
+  assert_eq "50a: the token, JSON and the curl-like agent" \
+    "Bearer $G49_TOKEN|application/json|curl/8.0 (stride-heartbeat)" "$(g49_last '.auth + "|" + .ctype + "|" + .ua')"
+  assert_eq "50a: the session key is 64 lowercase hex" "yes" \
+    "$(g49_last '.body | fromjson | .session_key' | grep -qE '^[0-9a-f]{64}$' && echo yes || echo no)"
+  assert_eq "50a: no task heartbeat stamp is written" "no" "$(g49_has "$G50_D/.stride/.heartbeat-last")"
+  g49_run "$G50_D"; g49_run "$G50_D" heartbeat-post
+  assert_eq "50a: nothing more within 60 seconds" "1" "$(g49_quiet)"
+  g50_sstamp "$G50_D" -60; g49_run "$G50_D"
+  assert_eq "50a: exactly 60 seconds is not over 60" "1" "$(g49_quiet)"
+  g50_sstamp "$G50_D" -61; g49_run "$G50_D"
+  assert_eq "50a: over 60 seconds sends again" "2" "$(g49_wait 2)"
+  assert_eq "50a: the raw session id is never sent" "no" \
+    "$(grep -qF "$G50_SID" "$G49_LOG" && echo yes || echo no)"
+  assert_eq "50a: nor stored under .stride/" "no" \
+    "$(cat "$G50_D/.stride/"* "$G50_D/.stride/".* 2>/dev/null | grep -qF "$G50_SID" && echo yes || echo no)"
+  # The agent name comes from an env cache that names no claim.
+  g50_reset; rm -f "$G50_D/.stride/.session-signal-last"
+  printf "AGENT_NAME='Claude Opus 5.5'\n" > "$G50_D/.stride-env-cache"
+  g49_run "$G50_D"
+  assert_eq "50a: a cache with no claim still sends the signal, with its agent" "$G50_BODY_AGENT" \
+    "$(g49_wait 1 > /dev/null; g49_last .body)"
+
+  # --- 50b (matrix row 1): claim present means no signal ---
+  g50_reset
+  G50_D=$(g49_proj 50-b); g50_bash_call "$G50_D" pre; g49_stamp "$G50_D" -61
+  g49_run "$G50_D"
+  assert_eq "50b: a claimed task gets its heartbeat and no signal" "/api/tasks/4242/activity=1 " \
+    "$(g49_wait 1 > /dev/null; sleep 0.5; g50_paths)"
+  assert_eq "50b: with the body it always had" "$G49_BODY" "$(g49_last .body)"
+  g50_reset; g49_stamp "$G50_D" -30
+  g49_run "$G50_D"
+  assert_eq "50b: no heartbeat due and a claim held sends nothing" "0" "$(g49_quiet)"
+
+  # --- 50c (matrix row 4): the activity names the section running now, and a
+  # completion kept for after_goal sends a signal ---
+  g50_reset
+  G50_D=$(g50_proj c); g50_bash_call "$G50_D" pre
+  HOOK_NAME=after_goal g49_run "$G50_D"
+  assert_eq "50c: an inherited HOOK_NAME never names an activity" "false" \
+    "$(g49_wait 1 > /dev/null; g49_last '.body | fromjson | has("activity")')"
+  g50_reset
+  G50_D=$(g49_proj 50-c2)
+  cat > "$G50_D/.stride.md" <<'G50MD'
+## before_review
+
+```bash
+true
+```
+
+## after_review
+
+```bash
+printf '%s\n' $(( $(date +%s) - 61 )) > "$CLAUDE_PROJECT_DIR/.stride/.session-signal-last"
+true
+```
+
+## after_goal
+
+```bash
+printf '%s\n' $(( $(date +%s) - 61 )) > "$CLAUDE_PROJECT_DIR/.stride/.session-signal-last"
+true
+```
+G50MD
+  g50_sstamp "$G50_D" -10; g49_stamp "$G50_D" -61
+  g50_post_api "$G50_D" complete \
+    "$(jq -nc '{data:{id:4242,identifier:"W9001",needs_review:false,parent_id:11},hooks:[{name:"after_doing"},{name:"before_review"},{name:"after_goal",env:{GOAL_ID:"11"}}]}')"
+  assert_eq "50c: the completion records its claim as completed" "4242:777" \
+    "$(cat "$G50_D/.stride/.heartbeat-completed" 2>/dev/null)"
+  g49_wait 1 > /dev/null; sleep 0.5
+  assert_eq "50c: after_goal sends a signal and no task heartbeat goes out" \
+    "/api/agent_sessions/signal=1 " "$(g50_paths)"
+  assert_eq "50c: with the exact after_goal body" \
+    '{"session_key":"'"$G50_KEY"'","agent_name":"Claude Opus 5.5","activity":"after_goal",'"$G50_CLIENT"'}' \
+    "$(g49_last .body)"
+  g50_reset; g49_stamp "$G50_D" -61
+  g50_post_api "$G50_D" mark_reviewed "$(jq -nc '{data:{id:4242,identifier:"W9001"},hooks:[{name:"after_review"}]}')"
+  assert_eq "50c: a mark_reviewed after_review section names after_review" \
+    "/api/agent_sessions/signal=1 after_review" "$(g49_wait 1 > /dev/null; sleep 0.5; g50_paths)$(g49_last '.body | fromjson | .activity')"
+
+  # --- 50d (matrix row 3): each opt-out sends nothing ---
+  g50_reset
+  G50_D=$(g50_proj d); g50_bash_call "$G50_D" pre
+  for _g50_v in 0 off FALSE no; do
+    STRIDE_LIVE_REPORTING="$_g50_v" g49_run "$G50_D"
+    assert_eq "50d: STRIDE_LIVE_REPORTING=$_g50_v sends no signal and stamps nothing" "0|no" \
+      "$(g49_quiet)|$(g49_has "$G50_D/.stride/.session-signal-last")"
+  done
+  printf 'live_reporting: off\n\n## before_doing\n```bash\n```\n' > "$G50_D/.stride.md"
+  g49_run "$G50_D"
+  assert_eq "50d: a live_reporting: off line sends no signal" "0|no" \
+    "$(g49_quiet)|$(g49_has "$G50_D/.stride/.session-signal-last")"
+  G50_D=$(g50_proj d2); g50_bash_call "$G50_D" pre; rm -f "$G50_D/.stride_auth.md"
+  g49_run "$G50_D"
+  assert_eq "50d: no .stride_auth.md sends nothing" "0" "$(g49_quiet)"
+  G50_D=$(g50_proj d3); g50_bash_call "$G50_D" pre
+  printf -- '- **API URL:** `http://stride.example.invalid`\n- **API Token:** `%s`\n' "$G49_TOKEN" > "$G50_D/.stride_auth.md"
+  g49_run "$G50_D"
+  assert_eq "50d: plain http off loopback sends nothing" "0|no" \
+    "$(g49_quiet)|$(g49_has "$G50_D/.stride/.session-signal-last")"
+
+  # --- 50e (matrix row 2): a hanging server never slows the tool call ---
+  g50_reset
+  G50_D=$(g50_proj e); g50_bash_call "$G50_D" pre; echo 5 > "$G50_SIG.sleep"
+  g49_run "$G50_D"
+  assert_eq "50e: exit 0 and under 1.5 s ($G49_MS ms)" "0|yes" "$G49_RC|$([ "$G49_MS" -lt 1500 ] && echo yes || echo no)"
+  assert_contains "50e: the timeout is logged" "signal http=000 curl_exit=28" \
+    "$(g50_logwait "$G50_D/.stride/heartbeat.log" curl_exit=28)"
+  rm -f "$G50_SIG.sleep"
+
+  # --- 50f (matrix row 2): a 404 from an older server is logged once ---
+  g50_reset
+  G50_D=$(g50_proj f); g50_bash_call "$G50_D" pre
+  echo 404 > "$G50_SIG.status"; printf '{"error":"not_found"}' > "$G50_SIG.body"
+  g49_run "$G50_D"; g49_wait 1 > /dev/null; sleep 0.3
+  assert_eq "50f: a 404 exits 0 and prints nothing" "0|" "$G49_RC|$G49_OUT"
+  rm -f "$G50_D/.stride/.session-signal-last"
+  g49_run "$G50_D"; g49_wait 2 > /dev/null; sleep 0.3
+  assert_eq "50f: two signals, one 404 line" "2|1" \
+    "$(g49_count)|$(grep -c 'signal http=404' "$G50_D/.stride/heartbeat.log")"
+  rm -f "$G50_SIG.status" "$G50_SIG.body" "$G50_D/.stride/.session-signal-last"
+  g49_run "$G50_D"; g49_wait 3 > /dev/null; sleep 0.3
+  assert_eq "50f: a 202 clears the logged-once marker" "no" "$(g49_has "$G50_D/.stride/.session-signal-404")"
+
+  # --- 50g: 429s are logged and never fatal ---
+  for _g50_c in too_many_sessions rate_limited; do
+    g50_reset
+    G50_D=$(g50_proj "g-$_g50_c"); g50_bash_call "$G50_D" pre
+    echo 429 > "$G50_SIG.status"; printf '{"error":"%s"}' "$_g50_c" > "$G50_SIG.body"
+    g49_run "$G50_D"
+    assert_eq "50g: a 429 $_g50_c exits 0 and prints nothing" "0|" "$G49_RC|$G49_OUT"
+    assert_contains "50g: and is logged with its code" "signal http=429 curl_exit=0 error=$_g50_c" \
+      "$(g50_logwait "$G50_D/.stride/heartbeat.log" "error=$_g50_c")"
+    g49_run "$G50_D" heartbeat-post
+    assert_eq "50g: no stop notice or stop message" "no|" \
+      "$(g49_has "$G50_D/.stride/.heartbeat-notice")|$G49_OUT"
+  done
+  rm -f "$G50_SIG.status" "$G50_SIG.body"
+
+  # --- 50h (matrix row 5): the heartbeat path still never reads stdin ---
+  g50_reset
+  G50_D=$(g50_proj h)
+  g49_run "$G50_D" heartbeat '{"session_id":"stdin-only-id","tool_input":{"command":"curl -H \"Authorization: Bearer leaked_tok_50\" x"}}'
+  assert_eq "50h: a session id offered on the heartbeat's stdin is never read" "0|no" \
+    "$(g49_quiet)|$(g49_has "$G50_D/.stride/.session-key")"
+  mkfifo "$G50_DIR/fifo"
+  ( sleep 4; : ) > "$G50_DIR/fifo" &
+  _g50_w=$!
+  g50_bash_call "$G50_D" pre
+  _g50_t0=$(g49_now_ms)
+  CLAUDE_PROJECT_DIR="$G50_D" bash "$HOOK_SCRIPT" heartbeat < "$G50_DIR/fifo" > /dev/null 2>&1
+  _g50_ms=$(( $(g49_now_ms) - _g50_t0 ))
+  kill "$_g50_w" 2>/dev/null; wait "$_g50_w" 2>/dev/null; rm -f "$G50_DIR/fifo"
+  assert_eq "50h: a stdin that never closes does not hold the signal ($_g50_ms ms)" "yes|1" \
+    "$([ "$_g50_ms" -lt 1500 ] && echo yes || echo no)|$(g49_wait 1)"
+  assert_eq "50h: the session-signal functions sit inside the never-reads-stdin block" "yes" \
+    "$(sed -n '/^# --- (W3251) Heartbeat-only path/,/^if \[ "\$PHASE" = "heartbeat" \]/p' "$HOOK_SCRIPT" \
+      | grep -cE '^(stride_session_key|stride_session_signal_send|stride_session_signal_body)\(\)' | awk '{print ($1==3)?"yes":"no"}')"
+
+  # --- 50i (matrix row 4): a completed task kept for after_goal sends a signal, no stop message ---
+  g50_reset
+  G50_D=$(g49_proj 50-i); g50_bash_call "$G50_D" pre
+  echo 409 > "$G49_ACT.status"; printf '{"error":"claim_released"}' > "$G49_ACT.body"
+  printf '4242:777\n' > "$G50_D/.stride/.heartbeat-completed"
+  g49_stamp "$G50_D" -61
+  g49_run "$G50_D"
+  g49_run "$G50_D" heartbeat-post
+  assert_eq "50i: a completed claim gets a signal, not a heartbeat" "/api/agent_sessions/signal=1 " \
+    "$(g49_wait 1 > /dev/null; sleep 0.5; g50_paths)"
+  assert_eq "50i: no stop notice and no stop message" "no|" \
+    "$(g49_has "$G50_D/.stride/.heartbeat-notice")|$G49_OUT"
+  # A failed completion records nothing.
+  G50_D2=$(g49_proj 50-i2)
+  g50_post_api "$G50_D2" complete '{"error":"validation_failed","errors":{"reviewer_result":["is invalid"]}}'
+  assert_eq "50i: a 422 completion leaves no completed marker" "no" "$(g49_has "$G50_D2/.stride/.heartbeat-completed")"
+  # The next claim brings the task heartbeat back.
+  g50_reset
+  printf "TASK_ID='4242'\nTASK_CLAIM_ID='778'\nAGENT_NAME='Claude Opus 5.5'\n" > "$G50_D/.stride-env-cache"
+  rm -f "$G50_D/.stride/.heartbeat-last"
+  g49_run "$G50_D"
+  assert_eq "50i: a new claim id heartbeats its task again" "/api/tasks/4242/activity=1 " \
+    "$(g49_wait 1 > /dev/null; sleep 0.5; g50_paths)"
+  rm -f "$G49_ACT.status" "$G49_ACT.body"
+
+  # --- 50j (matrix row 6): sh and ps1 send the same session signal bytes ---
+  if command -v pwsh > /dev/null 2>&1; then
+    g50_reset
+    G50_D=$(g50_proj j); g50_bash_call "$G50_D" pre
+    g49_run "$G50_D"
+    g49_wait 1 > /dev/null
+    rm -f "$G50_D/.stride/.session-signal-last"
+    (CLAUDE_PROJECT_DIR="$G50_D" pwsh -NoProfile -File "$SCRIPT_DIR/stride-hook.ps1" heartbeat < /dev/null > /dev/null 2>&1)
+    assert_eq "50j: the PowerShell twin exits 0" "0" "$?"
+    assert_eq "50j: both posted" "2" "$(g49_wait 2 80)"
+    _g50_req='[.method, .path, .ctype, .ua, .auth, .hex] | join("|")'
+    assert_eq "50j: method, path, Content-Type, User-Agent, Authorization and body bytes match" \
+      "$(sed -n 1p "$G49_LOG" | jq -r "$_g50_req")" "$(sed -n 2p "$G49_LOG" | jq -r "$_g50_req")"
+    assert_eq "50j: and the body is the expected one" "$G50_BODY" "$(sed -n 2p "$G49_LOG" | jq -r .body)"
+    G50_D2=$(g50_proj j2)
+    jq -nc --arg s "$G50_SID" '{session_id:$s,tool_input:{command:"echo hi"}}' \
+      | CLAUDE_PROJECT_DIR="$G50_D2" pwsh -NoProfile -File "$SCRIPT_DIR/stride-hook.ps1" pre > /dev/null 2>&1
+    assert_eq "50j: the PowerShell Bash path writes the same key file" \
+      "$(od -An -tx1 "$G50_D/.stride/.session-key" | tr -d ' \n')" \
+      "$(od -An -tx1 "$G50_D2/.stride/.session-key" 2>/dev/null | tr -d ' \n')"
+  else
+    echo "  SKIP: 50j: pwsh missing -- the cross-script comparison needs it"
+  fi
+
+  # --- 50k (matrix row 5): where the session key comes from ---
+  g50_reset
+  G50_D=$(g50_proj k)
+  CLAUDE_SESSION_ID="$G50_SID" g49_run "$G50_D"
+  assert_eq "50k: with no key file, CLAUDE_SESSION_ID is hashed" "$G50_KEY" \
+    "$(g49_wait 1 > /dev/null; g49_last '.body | fromjson | .session_key')"
+  g50_reset; rm -f "$G50_D/.stride/.session-signal-last"
+  g49_run "$G50_D"
+  assert_eq "50k: with neither, nothing is sent and nothing stamped" "0|no" \
+    "$(g49_quiet)|$(g49_has "$G50_D/.stride/.session-signal-last")"
+  for _g50_bad in 'has space' 'semi;colon' "$(printf 'x%.0s' $(seq 1 65))"; do
+    g50_bash_call "$G50_D" pre "$_g50_bad"
+    CLAUDE_SESSION_ID="$_g50_bad" g49_run "$G50_D"
+    assert_eq "50k: an unsafe or over-long id gives no key and no signal" "0|no" \
+      "$(g49_quiet)|$(g49_has "$G50_D/.stride/.session-key")"
+  done
+  # Copilot's documented payload: no session_id, or only a camelCase sessionId.
+  for _g50_in in '{"toolName":"bash","tool_input":{"command":"echo hi"}}' \
+                 '{"sessionId":"'"$G50_SID"'","tool_input":{"command":"echo hi"}}'; do
+    printf '%s' "$_g50_in" | CLAUDE_PROJECT_DIR="$G50_D" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
+    g49_run "$G50_D"
+    assert_eq "50k: a Copilot input with no session_id writes no key and sends nothing" "0|no" \
+      "$(g49_quiet)|$(g49_has "$G50_D/.stride/.session-key")"
+  done
+  echo 'not-a-key' > "$G50_D/.stride/.session-key"
+  g49_run "$G50_D"
+  assert_eq "50k: a garbage key file sends nothing" "0" "$(g49_quiet)"
+  jq -nc --arg s "$G50_SID" '{session_id:$s,agent_id:"sub-agent-1",agent_type:"explorer",tool_input:{command:"echo hi"}}' \
+    | CLAUDE_PROJECT_DIR="$G50_D" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
+  assert_eq "50k: a subagent's tool call keeps its parent's key" "$G50_KEY" "$(cat "$G50_D/.stride/.session-key")"
+  CLAUDE_SESSION_ID="other-session-2" g49_run "$G50_D"
+  assert_eq "50k: a process's own CLAUDE_SESSION_ID wins over the shared file" \
+    "$(g50_sha other-session-2)" "$(g49_wait 1 > /dev/null; g49_last '.body | fromjson | .session_key')"
+  G50_D=$(g50_proj k3); rm -rf "$G50_D/.stride" "$G50_D/.stride.md"
+  g50_bash_call "$G50_D" pre; g50_bash_call "$G50_D" post
+  assert_eq "50k: outside a Stride project (no .stride.md) a shell call leaves no .stride/" "no" \
+    "$([ -e "$G50_D/.stride" ] && echo yes || echo no)"
+  g50_reset; G50_D=$(g50_proj k2)
+  g50_bash_call "$G50_D" post
+  assert_eq "50k: the post phase writes the key too, and prints nothing" "$G50_KEY|" \
+    "$(cat "$G50_D/.stride/.session-key" 2>/dev/null)|$(jq -nc --arg s "$G50_SID" '{session_id:$s,tool_input:{command:"echo hi"}}' | CLAUDE_PROJECT_DIR="$G50_D" bash "$HOOK_SCRIPT" post 2>/dev/null)"
+
+  # --- 50l: Pull the Rug -- the token revoked between tasks ---
+  for _g50_s in 401 403; do
+    g50_reset
+    G50_D=$(g50_proj "l-$_g50_s"); g50_bash_call "$G50_D" pre
+    echo "$_g50_s" > "$G50_SIG.status"; printf '{"error":"unauthorized"}' > "$G50_SIG.body"
+    g49_run "$G50_D"
+    assert_contains "50l: a $_g50_s is logged and never fatal" "signal http=$_g50_s" \
+      "$(g50_logwait "$G50_D/.stride/heartbeat.log" "http=$_g50_s")"
+    assert_eq "50l: the hook still exits 0 quietly" "0|" "$G49_RC|$G49_OUT"
+  done
+  rm -f "$G50_SIG.status" "$G50_SIG.body"
+
+  # --- 50m (matrix row 6): the request bytes match the stride reference ---
+  G50_REF="$SCRIPT_DIR/../../stride/hooks/stride-hook.sh"
+  if [ -f "$G50_REF" ]; then
+    g50_reset
+    G50_D=$(g50_proj m); g50_bash_call "$G50_D" pre
+    printf "AGENT_NAME='Claude Opus 5.5'\n" > "$G50_D/.stride-env-cache"
+    g49_run "$G50_D"; g49_wait 1 > /dev/null
+    G50_A=$(tail -n 1 "$G49_LOG")
+    g50_reset; rm -f "$G50_D/.stride/.session-signal-last"
+    (unset CLAUDE_SESSION_ID; CLAUDE_PROJECT_DIR="$G50_D" bash "$G50_REF" heartbeat < /dev/null > /dev/null 2>&1); g49_wait 1 > /dev/null
+    G50_B=$(tail -n 1 "$G49_LOG")
+    g50_norm() { printf '%s' "$1" | jq -r '[.method, .path, .ctype, .ua, .auth, (.body | sub(",\"client\":\\{[^}]*\\}"; ""))] | join("|")'; }
+    assert_eq "50m: the session-signal bytes match stride's for the same inputs (client aside)" \
+      "$(g50_norm "$G50_B")" "$(g50_norm "$G50_A")"
+    assert_eq "50m: and are the expected request" \
+      "POST|/api/agent_sessions/signal|application/json|curl/8.0 (stride-heartbeat)|Bearer $G49_TOKEN|{\"session_key\":\"$G50_KEY\",\"agent_name\":\"Claude Opus 5.5\"}" \
+      "$(g50_norm "$G50_A")"
+    assert_eq "50m: each names its own client.plugin" "stride stride-copilot" \
+      "$(printf '%s' "$G50_B" | jq -r '.body | fromjson | .client.plugin') $(printf '%s' "$G50_A" | jq -r '.body | fromjson | .client.plugin')"
+  else
+    echo "  SKIP: 50m: ../stride/hooks/stride-hook.sh is not beside this checkout"
+  fi
+
+  # --- 50n: the docs ---
+  assert_eq "50n: the README names the signal path, the key file, the completed marker and the no-session-id case" "4" \
+    "$(for _g50_t in '/api/agent_sessions/signal' '.stride/.session-key' '.stride/.heartbeat-completed' 'no `session_id`'; do
+         grep -qF -- "$_g50_t" "$SCRIPT_DIR/../README.md" && echo y; done | wc -l | tr -d ' ')"
+  assert_contains "50n: SECURITY.md says only the SHA-256 of the session id leaves" "SHA-256 of the session id" \
+    "$(cat "$SCRIPT_DIR/../SECURITY.md" 2>/dev/null)"
+  assert_eq "50n: the CHANGELOG between [Unreleased] and [2.50.0] names W3263 with stride W3261" "1" \
+    "$(awk '/^## \[Unreleased\]/{f=1; next} f && /^## \[2\.50\.0\]/{exit} f' "$SCRIPT_DIR/../CHANGELOG.md" | grep -c 'W3263.*W3261')"
+  assert_contains "50n: hooks.json's _comment records where the session id comes from" "session_id" \
+    "$(jq -r '._comment' "$SCRIPT_DIR/hooks.json")"
+
+  # --- 50o: break-it -- each guard, removed, lets the wrong thing through ---
+  G50_BROKEN="$G50_DIR/broken-hook.sh"
+  sed 's/^          \[ "\$_done" = "\$_tid:\$_cid" \] && _claimed=false$/          :/' "$HOOK_SCRIPT" > "$G50_BROKEN"
+  g50_reset
+  G50_D=$(g49_proj 50-o)
+  echo 409 > "$G49_ACT.status"; printf '{"error":"claim_released"}' > "$G49_ACT.body"
+  printf '4242:777\n' > "$G50_D/.stride/.heartbeat-completed"
+  g49_stamp "$G50_D" -61
+  if cmp -s "$G50_BROKEN" "$HOOK_SCRIPT"; then
+    G50_OUT=UNCHANGED
+  else
+    CLAUDE_PROJECT_DIR="$G50_D" bash "$G50_BROKEN" heartbeat < /dev/null > /dev/null 2>&1
+    g49_wait 1 > /dev/null; sleep 0.5
+    G50_OUT=$(CLAUDE_PROJECT_DIR="$G50_D" bash "$G50_BROKEN" heartbeat-post < /dev/null 2>/dev/null)
+  fi
+  assert_eq "50o: break-it -- with the completed-marker check removed, the stop message is printed" \
+    "$G49_STOP_JSON" "$G50_OUT"
+  rm -f "$G49_ACT.status" "$G49_ACT.body"
+  # Without the section passed through, the after_goal signal loses its activity.
+  sed 's/stride_heartbeat_main "\$_section" < \/dev\/null/stride_heartbeat_main < \/dev\/null/' "$HOOK_SCRIPT" > "$G50_BROKEN"
+  g50_reset
+  G50_D=$(g49_proj 50-o2)
+  cp "$G49_DIR/proj-50-c2/.stride.md" "$G50_D/.stride.md"
+  g50_sstamp "$G50_D" -10; g49_stamp "$G50_D" -61
+  if cmp -s "$G50_BROKEN" "$HOOK_SCRIPT"; then
+    G50_OUT=UNCHANGED
+  else
+    jq -nc --arg s "$G50_SID" --arg c "curl -sS -X PATCH $G49_API/api/tasks/4242/complete -d @p.json | tee r.json" \
+      --arg r "$(jq -nc '{data:{id:4242,identifier:"W9001",needs_review:false,parent_id:11},hooks:[{name:"after_doing"},{name:"before_review"},{name:"after_goal",env:{GOAL_ID:"11"}}]}')" \
+      '{session_id:$s,tool_input:{command:$c},tool_response:{stdout:$r}}' \
+      | CLAUDE_PROJECT_DIR="$G50_D" bash "$G50_BROKEN" post > /dev/null 2>&1
+    g49_wait 1 > /dev/null; sleep 0.3
+    G50_OUT="$(g50_paths)$(g49_last '.body | fromjson | has("activity")')"
+  fi
+  assert_eq "50o: break-it -- without the section passed to the heartbeat, the after_goal signal names no activity" \
+    "/api/agent_sessions/signal=1 false" "$G50_OUT"
+
+  kill "$G50_SRV_PID" 2>/dev/null || :
+  wait "$G50_SRV_PID" 2>/dev/null || :
+fi
+
 
 # ============================================================
 # Summary
