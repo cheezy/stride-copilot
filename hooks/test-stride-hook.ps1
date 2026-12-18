@@ -5661,13 +5661,13 @@ if ((Test-Path -LiteralPath $g29Wf) -and (Test-Path -LiteralPath $g29Cm)) {
     Assert-Contains "46b: Step 8 waits on review in continuous mode" 'Continuous mode waits instead (optional-continuous-mode.md).' $g29WfText
     Assert-Contains "46b: Step 8 waits at an empty Ready column" 'Continuous mode waits at an empty Ready column.' $g29WfText
     foreach ($g29A in @('continuous-mode-opt-in', 'wait-script-contract', 'continuous-waiting-state')) {
-        Assert-Eq "46c: anchor $g29A appears exactly once" '1' ([string][regex]::Matches($g29CmText, [regex]::Escape("<!-- canon:$g29A v1 -->")).Count)
+        Assert-Eq "46c: anchor $g29A appears exactly once" '1' ([string][regex]::Matches($g29CmText, [regex]::Escape("<!-- canon:$g29A v2 -->")).Count)
         Assert-NotContains "46c: anchor $g29A is absent from SKILL.md" "<!-- canon:$g29A " $g29WfText
     }
     Assert-Contains "46d: the doc states the 90 second window" '**The window is 90 seconds by default**' $g29CmText
     Assert-Contains "46d: stop removes the loop state" 'It deletes `.stride/.continuous-mode` and `.stride/.loop-state.json`, and prints `stopped`.' $g29CmText
 }
-foreach ($g29S in @('stride-wait', 'stride-continuous')) {
+foreach ($g29S in @('stride-wait', 'stride-continuous', 'stride-skip-list')) {
     Assert-Eq "46e: hooks/$g29S.sh exists" 'True' ([string](Test-Path -LiteralPath (Join-Path $ScriptDir "$g29S.sh")))
     Assert-Eq "46e: hooks/$g29S.ps1 twin exists" 'True' ([string](Test-Path -LiteralPath (Join-Path $ScriptDir "$g29S.ps1")))
 }

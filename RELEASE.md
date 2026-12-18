@@ -63,6 +63,7 @@ would have caught it.
    bash hooks/test-stride-continuous.sh
    pwsh -File hooks/test-stride-continuous.ps1
    bash hooks/test-stride-stop-gate.sh
+   bash hooks/test-continuous-skip.sh
    ```
 
    and the fleet drift check from the `stride` repository

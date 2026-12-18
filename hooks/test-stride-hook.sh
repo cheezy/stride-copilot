@@ -10680,13 +10680,13 @@ if [ -f "$G46_WF" ] && [ -f "$G46_CM" ]; then
   assert_contains "46b: Step 8 waits on review in continuous mode" 'Continuous mode waits instead (optional-continuous-mode.md).' "$(cat "$G46_WF")"
   assert_contains "46b: Step 8 waits at an empty Ready column" 'Continuous mode waits at an empty Ready column.' "$(cat "$G46_WF")"
   for G46_A in continuous-mode-opt-in wait-script-contract continuous-waiting-state; do
-    assert_eq "46c: anchor $G46_A appears exactly once" "1" "$(grep -c "<!-- canon:$G46_A v1 -->" "$G46_CM")"
+    assert_eq "46c: anchor $G46_A appears exactly once" "1" "$(grep -c "<!-- canon:$G46_A v2 -->" "$G46_CM")"
     assert_eq "46c: anchor $G46_A is absent from SKILL.md" "0" "$(grep -c "<!-- canon:$G46_A " "$G46_WF")"
   done
   assert_contains "46d: the doc states the 90 second window" '**The window is 90 seconds by default**' "$(cat "$G46_CM")"
   assert_contains "46d: stop removes the loop state" 'It deletes `.stride/.continuous-mode` and `.stride/.loop-state.json`, and prints `stopped`.' "$(cat "$G46_CM")"
 fi
-for G46_S in stride-wait stride-continuous; do
+for G46_S in stride-wait stride-continuous stride-skip-list; do
   assert_eq "46e: hooks/$G46_S.sh is executable" "yes" "$([ -x "$G46_ROOT/hooks/$G46_S.sh" ] && echo yes || echo no)"
   assert_eq "46e: hooks/$G46_S.ps1 twin exists" "yes" "$([ -f "$G46_ROOT/hooks/$G46_S.ps1" ] && echo yes || echo no)"
 done
