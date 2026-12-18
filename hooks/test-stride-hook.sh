@@ -11304,6 +11304,9 @@ G49PY
   g49_claim "$G49_D" '{"error":"no_tasks_available"}' > /dev/null
   assert_eq "49j: a claim with no task keeps the old identity but drops the old claim id" "TASK_ID='1'|0" \
     "$(grep '^TASK_ID=' "$G49_D/.stride-env-cache" 2>/dev/null)|$(grep -c '^TASK_CLAIM_ID=' "$G49_D/.stride-env-cache" 2>/dev/null)"
+  # (W3332) A claim now also posts its claim step; this case counts only the
+  # heartbeat, so the step is marked sent already. Group 51 tests the step.
+  : > "$G49_D/.stride/.step-sent.4242.902.claim"
   g49_claim "$G49_D" "{$G49_TASK,\"claim_id\":902}" > /dev/null
   g49_reset; g49_stamp "$G49_D" -61
   g49_run "$G49_D"
@@ -11318,6 +11321,9 @@ G49PY
     local _d="$1"; shift
     { printf '## before_doing\n\n```bash\n'; printf '%s\n' "$@"; printf '```\n'; } > "$_d/.stride.md"
     rm -f "$_d/.stride-env-cache"
+    # (W3332) A claim now also posts its claim step; these cases count only
+    # heartbeats, so the step is marked sent already. Group 51 tests the step.
+    : > "$_d/.stride/.step-sent.4242.777.claim"
     G49_OUT=$(g49_claim "$_d" "{$G49_TASK,\"claim_id\":777}")
     G49_RC=$?
   }
@@ -11379,6 +11385,8 @@ G49PY
     G49_Q=$(g49_proj m-ps); g49_stamp "$G49_Q" -61
     printf '## before_doing\n\n```bash\necho one\necho two\n```\n' > "$G49_Q/.stride.md"
     rm -f "$G49_Q/.stride-env-cache"; g49_reset
+    # (W3332) Only the section's heartbeat is counted; the claim step is Group 51's.
+    : > "$G49_Q/.stride/.step-sent.4242.777.claim"
     jq -nc --arg c "curl -sS -X POST $G49_API/api/tasks/claim -d @c.json | tee r.json" --arg r "{$G49_TASK,\"claim_id\":777}" \
       '{session_id:"s49",tool_input:{command:$c},tool_response:{stdout:$r}}' \
       | CLAUDE_PROJECT_DIR="$G49_Q" pwsh -NoProfile -File "$SCRIPT_DIR/stride-hook.ps1" post > /dev/null 2>&1
@@ -11432,6 +11440,7 @@ G49PY
   g49_reset
   G49_D=$(g49_proj o2); g49_stamp "$G49_D" -61
   printf '## before_doing\n\n```bash\necho one\n```\n' > "$G49_D/.stride.md"; rm -f "$G49_D/.stride-env-cache"
+  : > "$G49_D/.stride/.step-sent.4242.777.claim"   # (W3332) count only the heartbeat
   jq -nc --arg c "curl -sS -X POST $G49_API/api/tasks/claim -d @c.json | tee r.json" --arg r "{$G49_TASK,\"claim_id\":777}" \
     '{session_id:"s49",tool_input:{command:$c},tool_response:{stdout:$r}}' \
     | CLAUDE_PROJECT_DIR="$G49_D" bash "$G49_BROKEN" post > /dev/null 2>&1
@@ -11861,6 +11870,473 @@ G50MD
   wait "$G50_SRV_PID" 2>/dev/null || :
 fi
 
+
+# ============================================================
+# Test Group 51: W3332 -- the step events
+# (a port of stride W3273 and W3274, by way of stride-codex W3331)
+# ============================================================
+# While a task is claimed: claim finished after a claim (Bash post), and
+# complete started plus the skipped steps just before a completion (Bash pre,
+# once ## after_doing has passed). Copilot has no subagent dispatch hook, so no
+# explorer, planner or reviewer event is ever sent: 51d pins that the
+# agent-step phases stride's block carries are never registered and send
+# nothing, and it has no task-runner agent, so stride's 87j has no
+# counterpart. Driven against Group 49's stand-in API. Racing calls wait on
+# their own pids, never a bare `wait`, which would also wait on the server.
+echo ""
+echo "=== Test Group 51: W3332 step events ==="
+
+unset CLAUDE_SESSION_ID
+G51_DIR="$TMPDIR_TEST/w3332"
+mkdir -p "$G51_DIR"
+# A token-shaped value planted in every prompt field: it must never reach a
+# request, a log, a stamp or a marker.
+G51_TOK="stride_live_G51promptTOKEN7a2e"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G49_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 51: python3, curl, jq or Group 49's stand-in server missing"
+else
+  G49_SRV="$G51_DIR/srv"
+  G49_LOG="$G51_DIR/requests.log"
+  mkdir -p "$G49_SRV/api/tasks/4242"
+  python3 "$G49_DIR/srv.py" "$G49_SRV" "$G51_DIR/port" "$G49_LOG" > /dev/null 2>&1 &
+  G51_SRV_PID=$!
+  for _g51_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G51_DIR/port" ] && break
+    sleep 0.25
+  done
+  G49_API="http://127.0.0.1:$(cat "$G51_DIR/port" 2>/dev/null)"
+  G49_ACT="$G49_SRV/api/tasks/4242/activity"
+
+  # stride Group 86's fixtures, unchanged.
+  cat > "$G51_DIR/steps.json" <<'G51STEPS'
+{"completion_summary":"G86SUMSENTINEL",
+ "workflow_steps":[
+   {"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},
+   {"name":"planner","dispatched":false,"reason":"no code given"},
+   {"name":"implementation","dispatched":true,"duration_ms":5},
+   {"name":"reviewer","dispatched":false,"reason_code":"not_a_code","reason":"G86REASONSENTINEL"},
+   {"name":"after_doing","dispatched":false,"reason":"hook"},
+   {"name":"before_review","dispatched":false,"reason":"hook"},
+   {"name":"mystery","dispatched":false,"reason":"x"},
+   {"name":"explorer","dispatched":"false","reason":"not a boolean"},
+   "junk"]}
+G51STEPS
+  cat > "$G51_DIR/flow.json" <<'G51FLOW'
+{"workflow_steps":[
+   {"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},
+   {"name":"planner","dispatched":false,"reason":"no code given"},
+   {"name":"implementation","dispatched":true,"duration_ms":5},
+   {"name":"reviewer","dispatched":false,"reason":"G86REASONSENTINEL"},
+   {"name":"after_doing","dispatched":false,"reason":"hook"},
+   {"name":"before_review","dispatched":false,"reason":"hook"}]}
+G51FLOW
+  G51_SKIPS='{"step":"explorer","state":"skipped","reason_code":"ran_inline","reason":"r"},{"step":"planner","state":"skipped","reason":"no code given"},{"step":"reviewer","state":"skipped","reason":"G86REASONSENTINEL"}'
+  printf '%s' '{"workflow_steps":[{"name":"planner","dispatched":false,"reason":"q\"b\\n\nt\tc\u0001d\u007f/\u2028\u00e9"},{"name":"explorer","dispatched":false,"reason":"2026-12-17T10:00:00Z"}]}' > "$G51_DIR/canon.json"
+  G51_CANON=$(printf '{"step":"planner","state":"skipped","reason":"q\\"b\\\\n\\nt\\tc\\u0001d\\u007f/\342\200\250\303\251"},{"step":"explorer","state":"skipped","reason":"2026-12-17T10:00:00Z"}')
+  python3 -c 'import json; print(json.dumps({"workflow_steps":[{"name":"planner","dispatched":False,"reason":"\u00e9\U0001F600"*125},{"name":"explorer","dispatched":False,"reason":"a"*200},{"name":"reviewer","dispatched":False,"reason":"b"*201}]}))' > "$G51_DIR/long.json"
+  jq -nc '{workflow_steps: [range(0; 30) | {name: "planner", dispatched: false, reason: "r\(.)"}]}' > "$G51_DIR/many.json"
+
+  G51_CLIENT='"client":{"plugin":"stride-copilot","version":"'"$G49_VER"'"}'
+  G51_HEAD='{"claim_id":777,"events":['
+  G51_CLAIM_BODY="$G51_HEAD"'{"step":"claim","state":"finished"}],'"$G51_CLIENT"'}'
+  G51_DONE_BODY="$G51_HEAD"'{"step":"complete","state":"started"},'"$G51_SKIPS"'],'"$G51_CLIENT"'}'
+  G51_BARE_BODY="$G51_HEAD"'{"step":"complete","state":"started"}],'"$G51_CLIENT"'}'
+  # The completion call exactly as stride-completing-tasks writes it: the task
+  # id is a shell variable and the body is built by jq inside the command.
+  G51_CMD='curl -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" -H "Authorization: Bearer $STRIDE_API_TOKEN" -H "Content-Type: application/json" -d "$(jq -n --slurpfile oc "$CLAUDE_PROJECT_DIR/.stride/.outcomes-W4242.json" '"'"'{agent_name: "x", workflow_steps: $oc[0].workflow_steps}'"'"')" | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"'
+  G51_ENV=""
+
+  # g51_proj <name> -> g49_proj's task 4242 / claim 777, with the claim's
+  # identifier cached and the completion's outcomes file written.
+  g51_proj() {
+    local _d
+    _d=$(g49_proj "51-$1")
+    printf "TASK_IDENTIFIER='W4242'\n" >> "$_d/.stride-env-cache"
+    cp "$G51_DIR/flow.json" "$_d/.stride/.outcomes-W4242.json"
+    printf '%s' "$_d"
+  }
+  # g51_noclaim <project> -- the cache names no claim id.
+  g51_noclaim() { grep -v '^TASK_CLAIM_ID=' "$1/.stride-env-cache" > "$1/.stride-env-cache.n"; mv "$1/.stride-env-cache.n" "$1/.stride-env-cache"; }
+  # g51_claim <project> [claim id] [script] [command] -- a claim's PostToolUse.
+  g51_claim() {
+    local _in _t0
+    _in=$(jq -nc --arg c "${4:-curl -sS -X POST $G49_API/api/tasks/claim -d @c.json | tee .stride/.last-api-response.json}" \
+      --arg r '{"data":{"id":4242,"identifier":"W4242","title":"t","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{}},"claim_id":'"${2:-777}"'}' \
+      '{session_id:"s51",tool_input:{command:$c},tool_response:{stdout:$r}}')
+    _t0=$(g49_now_ms)
+    printf '%s' "$_in" | env $G51_ENV CLAUDE_PROJECT_DIR="$1" bash "${3:-$HOOK_SCRIPT}" post > /dev/null 2>&1
+    G51_RC=$?
+    G51_MS=$(( $(g49_now_ms) - _t0 ))
+  }
+  # g51_complete <project> [command] [script] -- a completion's PreToolUse.
+  # Sets G51_RC, G51_MS and G51_N, the request count the moment it returned.
+  g51_complete() {
+    local _in _t0
+    _in=$(jq -nc --arg c "${2:-$G51_CMD}" '{session_id:"s51",tool_input:{command:$c}}')
+    _t0=$(g49_now_ms)
+    printf '%s' "$_in" | env $G51_ENV CLAUDE_PROJECT_DIR="$1" bash "${3:-$HOOK_SCRIPT}" pre > /dev/null 2>&1
+    G51_RC=$?
+    G51_MS=$(( $(g49_now_ms) - _t0 ))
+    G51_N=$(g49_count)
+  }
+  # g51_agent <project> <phase> <subagent type> -- a dispatch tool's hook input
+  # whose prompt fields all carry the token, fed to any phase.
+  g51_agent() {
+    G51_OUT=$(jq -nc --arg t "$3" --arg tok "$G51_TOK" '
+      {session_id: "s51", tool_name: "task", tool_use_id: "call_1",
+       tool_input: {subagent_type: $t, agent_type: $t, prompt: ("G51PROMPTSENTINEL " + $tok), description: $tok,
+                    command: ("echo " + $tok)},
+       tool_response: ("G51OUTSENTINEL " + $tok)}' \
+      | env $G51_ENV CLAUDE_PROJECT_DIR="$1" bash "$HOOK_SCRIPT" "$2" 2>&1)
+    G51_RC=$?
+  }
+  g51_stamps() { (cd "$1/.stride" && ls -a | grep -c '^\.agent-step\.' || :); }
+  g51_settle() { sleep 2.3; }
+
+  # --- 51c (matrix row 1): no hook step, reason codes and the 200 cut ---
+  # Unit rows first: they need no server. g51_fn runs a hook function with
+  # everything above the stdin read loaded.
+  G51_SRC=$(awk '/^INPUT=\$\(cat\)$/{exit} {print}' "$HOOK_SCRIPT")
+  # Its project holds a .stride.md, or the script would stop before the call.
+  mkdir -p "$G51_DIR/unit"; : > "$G51_DIR/unit/.stride.md"
+  g51_fn() {
+    local _g51_args=("$@")
+    ( set +u; set -- g51-unit; export CLAUDE_PROJECT_DIR="$G51_DIR/unit"
+      eval "$G51_SRC" 2>/dev/null; "${_g51_args[@]}" ) 2>/dev/null
+  }
+  assert_eq "51c: stride-copilot: no hook step is ever sent, and reason_code and reason are checked and cut to 200 code points -- the skips" \
+    "$G51_SKIPS" "$(g51_fn stride_step_skipped_events "$G51_DIR/steps.json")"
+  assert_eq "51c: after_doing and before_review are never among them" "0" \
+    "$(g51_fn stride_step_skipped_events "$G51_DIR/steps.json" | grep -c 'after_doing\|before_review\|before_doing\|after_review')"
+  assert_eq "51c: jq's escaping is stride's canon" "$G51_CANON" \
+    "$(g51_fn stride_step_skipped_events "$G51_DIR/canon.json")"
+  _g51_long=$(g51_fn stride_step_skipped_events "$G51_DIR/long.json")
+  assert_eq "51c: reasons are cut to 200 code points" "200 200 200" \
+    "$(printf '[%s]' "$_g51_long" | jq -r 'map(.reason | length) | map(tostring) | join(" ")')"
+  assert_eq "51c: an exact 200 is sent whole and 201 is cut" "yes" \
+    "$(printf '[%s]' "$_g51_long" | jq -r 'if .[1].reason == ("a" * 200) and .[2].reason == ("b" * 200) then "yes" else "no" end')"
+  assert_eq "51c: at most 19 skips" "19" \
+    "$(printf '[%s]' "$(g51_fn stride_step_skipped_events "$G51_DIR/many.json")" | jq 'length')"
+  assert_eq "51c: the six reason codes are defined above the stride block" "6" \
+    "$(g51_fn eval 'printf "%s" "$STRIDE_STEP_REASON_CODES"' | jq 'length')"
+
+  # --- 51a (matrix row 0): claim finished, once, in the background ---
+  g49_reset
+  G51_D=$(g51_proj a); rm -f "$G51_D/.stride-env-cache"
+  g51_claim "$G51_D"
+  assert_eq "51a: stride-copilot: a successful claim posts claim finished once, in the background -- exit 0" "0" "$G51_RC"
+  assert_eq "51a: exactly one request" "1" "$(g49_wait 1 > /dev/null; sleep 0.3; g49_count)"
+  assert_eq "51a: to the task's activity route" "POST /api/tasks/4242/activity" "$(g49_last '.method + " " + .path')"
+  assert_eq "51a: claim finished with the claim id, no agent name" "$G51_CLAIM_BODY" "$(g49_last .body)"
+  assert_eq "51a: with the token, JSON and the heartbeat user agent" \
+    "Bearer $G49_TOKEN|application/json|curl/8.0 (stride-heartbeat)" "$(g49_last '.auth + "|" + .ctype + "|" + .ua')"
+  assert_eq "51a: the sent marker is left and the heartbeat stamp refreshed" "yes|yes" \
+    "$(g49_has "$G51_D/.stride/.step-sent.4242.777.claim")|$(g49_has "$G51_D/.stride/.heartbeat-last")"
+  g51_claim "$G51_D"
+  assert_eq "51a: the same claim answered again sends nothing more" "1" "$(g49_quiet)"
+  : > "$G51_D/.stride/.step-sent.4242.555.claim"
+  : > "$G51_D/.stride/.agent-step.9.9.explorer.x"
+  : > "$G51_D/.stride/.agent-step.4242.777.reviewer.k"
+  g51_claim "$G51_D"
+  assert_eq "51a: a claim removes every other claim's markers and stamps, keeping its own" "no|no|yes|yes" \
+    "$(g49_has "$G51_D/.stride/.step-sent.4242.555.claim")|$(g49_has "$G51_D/.stride/.agent-step.9.9.explorer.x")|$(g49_has "$G51_D/.stride/.agent-step.4242.777.reviewer.k")|$(g49_has "$G51_D/.stride/.step-sent.4242.777.claim")"
+  g49_reset
+  G51_D=$(g51_proj a-unproven); rm -f "$G51_D/.stride-env-cache"
+  g51_claim "$G51_D" 777 "$HOOK_SCRIPT" "curl -sS -X POST $G49_API/api/tasks/claim -d '{\"identifier\":\"W9999\"}' | tee .stride/.last-api-response.json"
+  g51_claim "$G51_D" null
+  assert_eq "51a: a claim that cannot prove its own task, or carries no claim id, sends nothing" "0" "$(g49_quiet)"
+  g49_reset; echo 5 > "$G49_ACT.sleep"
+  G51_D=$(g51_proj a2); rm -f "$G51_D/.stride-env-cache"
+  g51_claim "$G51_D"
+  assert_eq "51a: a hanging server never holds the claim hook" "0|yes" \
+    "$G51_RC|$([ "$G51_MS" -lt 2000 ] && echo yes || echo "no ($G51_MS ms)")"
+  rm -f "$G49_ACT.sleep"; g51_settle
+  g49_reset
+  G51_D=$(g51_proj a3); rm -f "$G51_D/.stride-env-cache"
+  g51_claim "$G51_D" & _g51_p1=$!; g51_claim "$G51_D" & _g51_p2=$!; g51_claim "$G51_D" & _g51_p3=$!; wait "$_g51_p1" "$_g51_p2" "$_g51_p3"
+  assert_eq "51a: three racing claims send one" "1" "$(g49_quiet)"
+
+  # --- 51b (matrix row 5): complete started and the skips, before the completion ---
+  g49_reset
+  G51_D=$(g51_proj b)
+  g51_complete "$G51_D"
+  assert_eq "51b: stride-copilot: a completion posts complete started and one skipped event per undispatched explorer, planner, implementation or reviewer step, before the completion request -- exit 0" "0" "$G51_RC"
+  assert_eq "51b: the request is in before the hook returns" "1" "$G51_N"
+  assert_eq "51b: complete started, then the skips in payload order" "$G51_DONE_BODY" "$(g49_last .body)"
+  assert_eq "51b: the sent marker is left" "yes" "$(g49_has "$G51_D/.stride/.step-sent.4242.777.complete")"
+  assert_eq "51b: the 0600 body file is removed" "" "$(cd "$G51_D/.stride" && ls -a | grep '^\.heartbeat-body\.' || :)"
+  g51_complete "$G51_D"
+  assert_eq "51b: a second completion call sends nothing more" "1" "$G51_N"
+  g49_reset
+  G51_D=$(g51_proj b-fail)
+  printf '## after_doing\n\n```bash\nexit 1\n```\n' > "$G51_D/.stride.md"
+  g51_complete "$G51_D"
+  assert_eq "51b: a failing after_doing blocks the call and sends nothing" "2|0" "$G51_RC|$(g49_quiet)"
+  g49_reset
+  G51_D=$(g51_proj b2); g51_noclaim "$G51_D"
+  printf "TASK_CLAIM_ID='777'\n" >> "$G51_D/.stride-env-cache"
+  grep -v '^TASK_IDENTIFIER=' "$G51_D/.stride-env-cache" > "$G51_D/c"; mv "$G51_D/c" "$G51_D/.stride-env-cache"
+  mv "$G51_D/.stride/.outcomes-W4242.json" "$G51_D/.stride/.outcomes-4242.json"
+  g51_complete "$G51_D"
+  assert_eq "51b: with no identifier the numeric stem is read" "1|$G51_DONE_BODY" "$G51_N|$(g49_last .body)"
+  g49_reset
+  G51_D=$(g51_proj b3)
+  g51_complete "$G51_D" "curl -sS -X PATCH \"$G49_API/api/tasks/4242/complete\" -d @x.json | tee .stride/.last-api-response.json"
+  assert_eq "51b: a literal matching task id sends" "1|$G51_DONE_BODY" "$G51_N|$(g49_last .body)"
+  g49_reset
+  G51_D=$(g51_proj b5); rm -f "$G51_D/.stride/.outcomes-W4242.json"
+  g51_complete "$G51_D"
+  assert_eq "51b: no outcomes file sends complete started alone" "1|$G51_BARE_BODY" "$G51_N|$(g49_last .body)"
+  g49_reset
+  G51_D=$(g51_proj b6); mv "$G51_D/.stride/.outcomes-W4242.json" "$G51_DIR/b6-real.json"
+  ln -s "$G51_DIR/b6-real.json" "$G51_D/.stride/.outcomes-W4242.json"
+  g51_complete "$G51_D"
+  assert_eq "51b: a symlinked outcomes file is not read" "1|$G51_BARE_BODY" "$G51_N|$(g49_last .body)"
+  g49_reset
+  G51_D=$(g51_proj b7)
+  g51_complete "$G51_D" "curl -sS -X PATCH \"$G49_API/api/tasks/9999/complete\" -d @x.json | tee .stride/.last-api-response.json"
+  _g51_r1=$G51_N
+  g51_complete "$G51_D" "curl -sS -X PATCH \"$G49_API/api/tasks/4242/mark_reviewed\" | tee .stride/.last-api-response.json"
+  _g51_r2=$G51_N
+  g51_complete "$G51_D" "curl -sS -X POST \"$G49_API/api/tasks/claim\" | tee .stride/.last-api-response.json"
+  _g51_r3=$G51_N
+  g51_complete "$G51_D" "curl -sS -X PATCH \"$G49_API/api/tasks/W4242/complete\" -d @x.json | tee .stride/.last-api-response.json"
+  _g51_r4=$G51_N
+  g51_complete "$G51_D" "curl -sS -X PATCH \"\$STRIDE_API_URL/api/tasks/\$OTHER_ID/complete\" -d @x.json | tee .stride/.last-api-response.json"
+  assert_eq "51b: another task id, mark_reviewed, a claim, an identifier or another variable send nothing" "0|0|0|0|0|0" \
+    "$_g51_r1|$_g51_r2|$_g51_r3|$_g51_r4|$G51_N|$(g49_quiet)"
+  g51_complete "$G51_D" "curl -sS -X PATCH \"\$STRIDE_API_URL/api/tasks/\${TASK_ID}/complete\" -d @x.json | tee .stride/.last-api-response.json"
+  assert_eq "51b: \${TASK_ID} sends" "1" "$G51_N"
+  g49_reset
+  jq -nc --arg c "$G51_CMD" '{session_id:"s51",tool_input:{command:$c},tool_response:{stdout:"{}"}}' \
+    | CLAUDE_PROJECT_DIR="$(g51_proj b-post)" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  assert_eq "51b: the completion's PostToolUse sends nothing" "0" "$(g49_quiet)"
+  g49_reset
+  G51_D=$(g51_proj b8)
+  g51_complete "$G51_D" & _g51_p1=$!; g51_complete "$G51_D" & _g51_p2=$!; g51_complete "$G51_D" & _g51_p3=$!; wait "$_g51_p1" "$_g51_p2" "$_g51_p3"
+  assert_eq "51b: three racing completions send one" "1" "$(g49_quiet)"
+
+  # --- 51d (matrix row 3): Copilot has no dispatch hook ---
+  assert_eq "51d: stride-copilot: each mapped dispatch sends started then finished with a duration_ms, and other types, no type and no claim send nothing -- no hook entry runs an agent-step phase" \
+    "0" "$(grep -c 'agent-step' "$SCRIPT_DIR/hooks.json")"
+  assert_eq "51d: and no entry matches a dispatch tool" "0" \
+    "$(jq '[.hooks[]?[]? | select((.matcher // "") | test("(?i)agent|task|subagent"))] | length' "$SCRIPT_DIR/hooks.json")"
+  assert_eq "51d: the script never dispatches stride_agent_step_main" "0" \
+    "$(grep -c '^ *stride_agent_step_main \(pre\|post\)' "$HOOK_SCRIPT")"
+  g49_reset
+  G51_D=$(g51_proj d)
+  for _g51_ph in agent-step agent-step-post pre post; do
+    for _g51_t in stride:task-explorer Plan stride:task-reviewer; do
+      g51_agent "$G51_D" "$_g51_ph" "$_g51_t"
+      [ "$G51_RC|$G51_OUT" = "0|" ] || echo "$_g51_ph $_g51_t $G51_RC" >> "$G51_DIR/d-loud"
+    done
+  done
+  assert_eq "51d: a dispatch's input fed to any phase exits 0, prints nothing, sends nothing and stamps nothing" \
+    "|0|0" "$(cat "$G51_DIR/d-loud" 2>/dev/null)|$(g49_quiet)|$(g51_stamps "$G51_D")"
+  g49_reset
+  G51_D=$(g51_proj d-noclaim); g51_noclaim "$G51_D"
+  g51_complete "$G51_D"
+  assert_eq "51d: with no claim id cached a completion sends nothing" "0" "$(g49_quiet)"
+  assert_contains "51d: the README says Copilot has no dispatch hook" "Copilot has no subagent dispatch hook" "$(cat "$SCRIPT_DIR/../README.md")"
+
+  # --- 51e: a dispatch prompt holding a token is never read, stored or sent ---
+  assert_eq "51e: stride-copilot: a dispatch prompt holding a token is never read, stored or sent -- requests" "0" \
+    "$(grep -c "$G51_TOK\|G51PROMPTSENTINEL\|G51OUTSENTINEL" "$G49_LOG")"
+  assert_eq "51e: nor in the log, a stamp or a marker under .stride/" "" \
+    "$(grep -rl "$G51_TOK\|G51PROMPTSENTINEL\|G51OUTSENTINEL" "$G51_DIR"/proj-51-d*/.stride 2>/dev/null || :)"
+  # The body reaches curl from a 0600 file, never from its argv. Only the
+  # step posts' argv lines count: the after_doing capture's own upload is not
+  # this group's subject.
+  mkdir -p "$G51_DIR/bin"
+  printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s/argv.log"\nexec %s "$@"\n' "$G51_DIR" "$(command -v curl)" > "$G51_DIR/bin/curl"
+  chmod +x "$G51_DIR/bin/curl"
+  g49_reset
+  G51_D=$(g51_proj e); rm -f "$G51_D/.stride-env-cache"
+  G51_ENV="PATH=$G51_DIR/bin:$PATH"
+  g51_claim "$G51_D"; g49_wait 1 > /dev/null
+  g51_complete "$G51_D"
+  G51_ENV=""
+  assert_eq "51e: both posts went out through the logged curl" "2|yes" \
+    "$(g49_count)|$(grep -q 'step=\|activity' "$G51_DIR/argv.log" 2>/dev/null && echo yes || echo no)"
+  assert_eq "51e: no curl argv carries a body, the token or a reason" "0" \
+    "$(grep 'stride-heartbeat' "$G51_DIR/argv.log" 2>/dev/null | grep -c "claim_id\|$G49_TOKEN\|G86REASONSENTINEL" || :)"
+  assert_eq "51e: no step body carries the command or the token" "0" \
+    "$(jq -r '.body' "$G49_LOG" | grep -c "$G49_TOKEN\|slurpfile\|STRIDE_API" || :)"
+
+  # --- 51f (matrix row 4): racing calls and a second round report once each ---
+  g49_reset
+  G51_D=$(g51_proj f)
+  echo 422 > "$G49_ACT.status"
+  g51_complete "$G51_D"
+  rm -f "$G49_ACT.status"
+  g51_complete "$G51_D"
+  assert_eq "51f: stride-copilot: parallel dispatches and a second review round each report once -- a completion retried after a refusal sends once" \
+    "1" "$(g49_quiet)"
+  g49_reset
+  g51_claim "$G51_D" 778
+  g49_wait 1 > /dev/null
+  printf "TASK_IDENTIFIER='W4242'\n" >> "$G51_D/.stride-env-cache"
+  g51_complete "$G51_D"
+  assert_eq "51f: a new claim of the same task sends its own claim and complete" "2|778 778" \
+    "$(g49_quiet)|$(jq -r '.body | fromjson | .claim_id' "$G49_LOG" | tr '\n' ' ' | sed 's/ $//')"
+  assert_eq "51f: and the old claim's markers are gone" "no|no" \
+    "$(g49_has "$G51_D/.stride/.step-sent.4242.777.complete")|$(g49_has "$G51_D/.stride/.step-sent.4242.777.claim")"
+  g51_settle
+
+  # --- 51g (matrix row 2): opt-outs, a hanging, failing or 409 server ---
+  for _g51_off in 0 false off no; do
+    g49_reset
+    G51_D=$(g51_proj "g-$_g51_off"); rm -f "$G51_D/.stride-env-cache"
+    G51_ENV="STRIDE_LIVE_REPORTING=$_g51_off"
+    g51_claim "$G51_D"
+    printf "TASK_IDENTIFIER='W4242'\n" >> "$G51_D/.stride-env-cache"
+    g51_complete "$G51_D"
+    G51_ENV=""
+    assert_eq "51g: stride-copilot: each opt-out sends no step event, and a hanging or 409 server never slows or fails a tool call -- STRIDE_LIVE_REPORTING=$_g51_off" \
+      "0|no|no" "$(g49_quiet)|$(g49_has "$G51_D/.stride/.step-sent.4242.777.claim")|$(g49_has "$G51_D/.stride/.step-sent.4242.777.complete")"
+  done
+  g49_reset
+  G51_D=$(g51_proj g-file)
+  printf 'live_reporting: off\n\n## before_doing\n```bash\n```\n' > "$G51_D/.stride.md"
+  g51_complete "$G51_D"
+  rm -f "$G51_D/.stride-env-cache"; g51_claim "$G51_D"
+  assert_eq "51g: a live_reporting: off line sends nothing" "0" "$(g49_quiet)"
+  for _g51_case in stopped completed auth; do
+    g49_reset
+    G51_D=$(g51_proj "g-$_g51_case")
+    case "$_g51_case" in
+      stopped) printf '4242:777\n' > "$G51_D/.stride/.heartbeat-stopped" ;;
+      completed) printf '4242:777\n' > "$G51_D/.stride/.heartbeat-completed" ;;
+      auth) rm -f "$G51_D/.stride_auth.md" ;;
+    esac
+    g51_complete "$G51_D"
+    assert_eq "51g: a $_g51_case pair sends nothing" "0|0" "$G51_RC|$(g49_quiet)"
+  done
+  # Copilot's completion hook takes a few seconds of its own (the after_doing
+  # capture), so the bound is on what the step post adds to a baseline run.
+  g49_reset
+  G51_D=$(g51_proj g-base)
+  g51_complete "$G51_D"
+  _g51_base=$G51_MS
+  g49_reset; echo 5 > "$G49_ACT.sleep"
+  G51_D=$(g51_proj g-hang)
+  g51_complete "$G51_D"
+  assert_eq "51g: a hanging server never fails or holds the completion past 2 s" "0|yes" \
+    "$G51_RC|$([ $((G51_MS - _g51_base)) -lt 3000 ] && echo yes || echo "no ($G51_MS ms against $_g51_base ms)")"
+  assert_contains "51g: the timeout is logged without the body" "task=4242 step=complete http=000" \
+    "$(cat "$G51_D/.stride/heartbeat.log" 2>/dev/null)"
+  assert_eq "51g: and the log carries no body" "0" "$(grep -c 'G86REASONSENTINEL\|claim_id' "$G51_D/.stride/heartbeat.log" 2>/dev/null || :)"
+  rm -f "$G49_ACT.sleep"; g51_settle
+  g49_reset; echo 409 > "$G49_ACT.status"; printf '{"error":"claim_released"}' > "$G49_ACT.body"
+  G51_D=$(g51_proj g-409)
+  g51_complete "$G51_D"
+  assert_eq "51g: a 409 never fails the completion hook, and stops the pair" "0|4242:777" \
+    "$G51_RC|$(cat "$G51_D/.stride/.heartbeat-stopped" 2>/dev/null)"
+  rm -f "$G49_ACT.status" "$G49_ACT.body"
+  g49_reset; echo 500 > "$G49_ACT.status"
+  G51_D=$(g51_proj g-500)
+  g51_complete "$G51_D"
+  assert_contains "51g: a 500 is logged" "task=4242 step=complete http=500" "$(cat "$G51_D/.stride/heartbeat.log" 2>/dev/null)"
+  rm -f "$G49_ACT.status"
+
+  # --- 51h (matrix row 6): the request bytes match the stride reference ---
+  G51_REF="$SCRIPT_DIR/../../stride/hooks/stride-hook.sh"
+  g51_norm() { jq -r '.method + "|" + .path + "|" + .ctype + "|" + .ua + "|" + .auth + "|" + (.body | fromjson | del(.client) | tojson)' "$G49_LOG"; }
+  if [ ! -f "$G51_REF" ]; then
+    echo "  SKIP: 51h: ../stride/hooks/stride-hook.sh is not beside this checkout"
+  else
+    g49_reset
+    G51_D=$(g51_proj h-ref)
+    cp "$G51_DIR/flow.json" "$G51_D/p.json"
+    (
+      # The hook runs without set -u; this harness runs with it.
+      set +u
+      set -- g51-ref
+      # Its definitions up to the phase dispatch.
+      eval "$(awk '/^if \[ "\$PHASE" = "heartbeat-post" \]/{exit} {print}' "$G51_REF")" > /dev/null 2>&1
+      PROJECT_DIR="$G51_D"; STRIDE_MD="$G51_D/.stride.md"; ENV_CACHE="$G51_D/.stride-env-cache"
+      STRIDE_STEP_REASON_CODES='["decision_matrix_skip","ran_inline","hook_body_empty","subsumed_by_task_spec","folded_into_prior_step","matrix_deviation"]'
+      stride_step_post_claim 4242 777
+      sleep 1
+      stride_step_post_complete 4242 "$G51_D/p.json"
+    ) > /dev/null 2>&1
+    g49_wait 2 > /dev/null
+    G51_THEIRS=$(g51_norm)
+    g49_reset
+    G51_D=$(g51_proj h-mine); rm -f "$G51_D/.stride-env-cache"
+    g51_claim "$G51_D"; g49_wait 1 > /dev/null
+    printf "TASK_IDENTIFIER='W4242'\n" >> "$G51_D/.stride-env-cache"
+    g51_complete "$G51_D"; g49_wait 2 > /dev/null
+    G51_MINE=$(g51_norm)
+    assert_eq "51h: stride-copilot: the request bytes match the stride 1.97.0 reference -- claim finished and complete started with the skips" \
+      "$G51_THEIRS" "$G51_MINE"
+    assert_eq "51h: and there were two" "2" "$(printf '%s\n' "$G51_MINE" | grep -c .)"
+    assert_eq "51h: both bodies carry this port's client" "stride-copilot|$G49_VER" \
+      "$(g49_last '.body | fromjson | .client.plugin + "|" + .client.version')"
+  fi
+  if command -v pwsh > /dev/null 2>&1; then
+    # The twin, run through bash so g51_claim and g51_complete can drive it.
+    printf '#!/bin/bash\nexec pwsh -NoProfile -File "%s/stride-hook.ps1" "$@"\n' "$SCRIPT_DIR" > "$G51_DIR/ps1.sh"
+    for _g51_fx in flow canon long many; do
+      g49_reset
+      G51_D=$(g51_proj "h-sh-$_g51_fx"); rm -f "$G51_D/.stride-env-cache"
+      cp "$G51_DIR/$_g51_fx.json" "$G51_D/.stride/.outcomes-W4242.json"
+      g51_claim "$G51_D"; g49_wait 1 > /dev/null
+      printf "TASK_IDENTIFIER='W4242'\n" >> "$G51_D/.stride-env-cache"
+      g51_complete "$G51_D"; g49_wait 2 > /dev/null
+      _g51_sh=$(jq -r '.method + "|" + .path + "|" + .ctype + "|" + .ua + "|" + .auth + "|" + .hex' "$G49_LOG")
+      g49_reset
+      G51_D=$(g51_proj "h-ps-$_g51_fx"); rm -f "$G51_D/.stride-env-cache"
+      cp "$G51_DIR/$_g51_fx.json" "$G51_D/.stride/.outcomes-W4242.json"
+      g51_claim "$G51_D" 777 "$G51_DIR/ps1.sh"
+      g49_wait 1 > /dev/null
+      printf "TASK_IDENTIFIER='W4242'\n" >> "$G51_D/.stride-env-cache"
+      g51_complete "$G51_D" "$G51_CMD" "$G51_DIR/ps1.sh"; g49_wait 2 > /dev/null
+      _g51_ps=$(jq -r '.method + "|" + .path + "|" + .ctype + "|" + .ua + "|" + .auth + "|" + .hex' "$G49_LOG")
+      assert_eq "51h: the PowerShell twin sends the same claim and complete bytes ($_g51_fx)" "$_g51_sh" "$_g51_ps"
+    done
+  else
+    echo "  SKIP: 51h twin parity: pwsh is not installed"
+  fi
+
+  # --- 51i: docs and version ---
+  assert_eq "51i: the CHANGELOG names W3332 with stride W3273 and W3274 once" "1" \
+    "$(grep -c 'W3332, a port of stride W3273 and W3274' "$SCRIPT_DIR/../CHANGELOG.md")"
+  assert_contains "51i: the README has the step events" "### The step events" "$(cat "$SCRIPT_DIR/../README.md")"
+  assert_contains "51i: SECURITY.md has the step events" "## The step events" "$(cat "$SCRIPT_DIR/../SECURITY.md")"
+  assert_contains "51i: the completing skill writes the outcomes file" '--slurpfile oc "$CLAUDE_PROJECT_DIR/.stride/.outcomes-<IDENTIFIER>.json"' \
+    "$(cat "$SCRIPT_DIR/../skills/stride-completing-tasks/SKILL.md")"
+
+  # --- 51j: break-it ---
+  G51_BROKEN="$G51_DIR/broken-complete.sh"
+  sed 's/^  copilot_step_post_complete "\$COMMAND" > \/dev\/null 2>&1 || :$/  :/' "$HOOK_SCRIPT" > "$G51_BROKEN"
+  g49_reset
+  G51_D=$(g51_proj j)
+  if cmp -s "$G51_BROKEN" "$HOOK_SCRIPT"; then G51_N=UNCHANGED; else g51_complete "$G51_D" "$G51_CMD" "$G51_BROKEN"; fi
+  assert_eq "51j: break-it -- without the pre-phase call a completion sends nothing" "0" "$G51_N"
+  G51_BROKEN="$G51_DIR/broken-mark.sh"
+  sed 's/^    stride_step_mark "\$_tid" "\$_cid" "\$_mark" || return 0$/    :/' "$HOOK_SCRIPT" > "$G51_BROKEN"
+  g49_reset
+  G51_D=$(g51_proj j2); rm -f "$G51_D/.stride-env-cache"
+  if cmp -s "$G51_BROKEN" "$HOOK_SCRIPT"; then _g51_bk=UNCHANGED; else
+    g51_claim "$G51_D" 777 "$G51_BROKEN" & _g51_p1=$!; g51_claim "$G51_D" 777 "$G51_BROKEN" & _g51_p2=$!; wait "$_g51_p1" "$_g51_p2"
+    _g51_bk=$(g49_quiet)
+  fi
+  assert_eq "51j: break-it -- without the sent marker two claims send two" "2" "$_g51_bk"
+  G51_BROKEN="$G51_DIR/broken-names.sh"
+  sed 's/^STRIDE_STEP_EVENT_NAMES=.*$/STRIDE_STEP_EVENT_NAMES='"'"'["explorer","planner","implementation","reviewer","after_doing"]'"'"'/' "$HOOK_SCRIPT" > "$G51_BROKEN"
+  g49_reset
+  G51_D=$(g51_proj j3)
+  if cmp -s "$G51_BROKEN" "$HOOK_SCRIPT"; then _g51_bk=UNCHANGED; else
+    g51_complete "$G51_D" "$G51_CMD" "$G51_BROKEN"; _g51_bk=$(g49_last '.body' | grep -c after_doing)
+  fi
+  assert_eq "51j: break-it -- with after_doing among the names a hook step goes out" "1" "$_g51_bk"
+
+  kill "$G51_SRV_PID" 2>/dev/null || :
+  wait "$G51_SRV_PID" 2>/dev/null || :
+fi
 
 # ============================================================
 # Summary

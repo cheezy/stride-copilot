@@ -341,6 +341,19 @@ While you hold **no** claim, the same two hooks tell Stride the session is still
 - **Two sessions in one project directory** share `.stride/`, so the last shell call's key wins in the file.
 - **Both twins.** `hooks/stride-hook.ps1` sends the same bytes from a `session-signal-send` child process.
 
+### The step events
+
+While you hold a claim, the hook also tells Stride which step of the workflow the task has reached (W3332, a port of stride W3273 and W3274). The board's live roster shows each held task's current step and how long it has been in it.
+
+- **What is sent.** Two requests per claim, each `POST /api/tasks/<id>/activity` with the heartbeat's headers, hosts and token handling, and no `agent_name`. After a successful claim, `{"claim_id":<n>,"events":[{"step":"claim","state":"finished"}],"client":{...}}`, in the background. Just before a completion goes out, once `## after_doing` has passed, `{"step":"complete","state":"started"}` followed by one `skipped` event per `workflow_steps` entry with `dispatched: false` whose name is `explorer`, `planner`, `implementation` or `reviewer`, in payload order and at most 19, in the foreground with a 2-second limit so it lands while the claim is still held.
+- **Copilot has no subagent dispatch hook.** Stride also reports the explorer, planner and reviewer as they start and finish, from a hook on its `Agent` tool. Copilot's hooks file has no such event, so `hooks/hooks.json` registers no entry for it and those steps are never reported live; the PowerShell twin dispatches no `agent-step` phase. The `stride_agent_step_*` functions stride's block carries are kept so the block stays a verbatim copy, but are never run. There is no task-runner agent either, so no dispatcher name is ever sent.
+- **The skipped steps come from the outcomes file.** The completion request's body is built inside the command, so the hook cannot read it there. `skills/stride-completing-tasks/SKILL.md` writes `workflow_steps` to `.stride/.outcomes-<IDENTIFIER>.json` first and the completion curl reads it with `--slurpfile`; the hook reads the same file (the identifier from `.stride-env-cache`, else the numeric task id), never a symlink. With no file, `complete started` is sent alone.
+- **Which task.** The completion URL must name `$TASK_ID` (or `${TASK_ID}`) or the cached task's literal id; anything else sends nothing. Each step is sent once per claim: `.stride/.step-sent.<task>.<claim>.<step>` is created before the post, and a new claim removes every other claim's markers.
+- **What is checked.** `reason_code` is sent only when it is one of the six the server accepts, and `reason` only when it is a string, cut to 200 characters. The hook steps (`after_doing`, `before_review`) are never sent: the server refuses them.
+- **Never in the way.** The claim's post runs in the background, the completion's in the foreground for at most 2 seconds, and the hook always exits 0 whatever the server answers. Failures go to `.stride/heartbeat.log` as fixed fields, labelled `step=claim` or `step=complete`.
+- **Opting out.** The heartbeat's opt-outs turn the step events off too, as does a claim already stopped or completed.
+- **Both twins.** `hooks/stride-hook.ps1` sends the same bytes; the claim's post runs in a `step-send` child process.
+
 ### Troubleshooting
 
 - **Hooks not firing**: Verify the plugin is installed (`copilot plugin list`) and `hooks.json` is referenced in `plugin.json`

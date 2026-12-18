@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.52.0] - 2026-12-18
+
+### Added
+
+- **Step events** (W3332, a port of stride W3273 and W3274). While a task is claimed, a successful claim posts `{"step":"claim","state":"finished"}` to `POST /api/tasks/<id>/activity` in the background, and a completion, once `## after_doing` has passed, posts `{"step":"complete","state":"started"}` followed by one `skipped` event per `workflow_steps` entry with `dispatched: false` named `explorer`, `planner`, `implementation` or `reviewer` (at most 19, `reason_code` only when it is one of the six the server accepts, `reason` cut to 200 code points), in the foreground with a 2-second limit. Each step is sent once per claim (`.stride/.step-sent.<task>.<claim>.<step>`, created exclusively), the hook steps are never sent, no `agent_name` is sent, the heartbeat's opt-outs apply, and the hook always exits 0. The completion request's body is built inside its command, so `skills/stride-completing-tasks/SKILL.md` now writes `workflow_steps` to `.stride/.outcomes-<IDENTIFIER>.json` and the curl reads it with `--slurpfile`, and the hook reads the same file (the identifier stem, else the numeric id, never a symlink), and the skill deletes it after a `2xx`. Copilot has no subagent dispatch hook, so the explorer, planner and reviewer events stride sends from its `Agent` hook are not reported: `hooks/hooks.json` registers no entry (its `_comment` says so), the PowerShell twin dispatches no `agent-step` phase, and the agent-step functions in stride's block are carried verbatim but never run. The heartbeat block is resynced to stride 1.97.0's verbatim but for the manifest path and plugin name (the claim and step posts write their body to a `0600` file, and log lines carry a `step=` label). Both twins change in lockstep (the PowerShell claim post runs in a `step-send` child) and send the same bytes. README and SECURITY.md describe it; bash Test Group 51 and PowerShell Test Group 34 cover it against stand-in servers, with byte checks against the PowerShell twin and `../stride/hooks/stride-hook.sh` when it sits beside this checkout.
+
 ## [2.51.0] - 2026-12-17
 
 ### Added

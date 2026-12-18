@@ -32,6 +32,18 @@ While no task is claimed, the same `heartbeat` and `heartbeat-post` phases, and 
 - **What reaches the model:** nothing. A session signal never prints and never writes a stop notice.
 - **Opt-out:** the heartbeat's opt-outs turn it off too.
 
+## The step events
+
+While a task is claimed, the claim's PostToolUse hook and the completion's PreToolUse hook (once `## after_doing` has passed) each post one step event (W3332, a port of stride W3273 and W3274).
+
+- **Request:** `POST /api/tasks/<id>/activity` with the heartbeat's headers, hosts, token handling and limits, and the body `{"claim_id":<n>,"events":[...],"client":{"plugin":"stride-copilot","version":"<v>"}}`. The events are `claim` `finished`, or `complete` `started` followed by `skipped` events for the explorer, planner, implementation and reviewer steps the completion's `workflow_steps` marks as not dispatched. No `agent_name` is sent.
+- **The only free text is each skipped step's `reason`,** read from `.stride/.outcomes-<IDENTIFIER>.json`, the file the completion's own payload is built from, cut to 200 characters. `reason_code` is sent only when it is one of six fixed values. A symlinked outcomes file or `.stride/` directory is never read.
+- **The body never reaches a command line.** It goes to curl from a `0600` file under `.stride/` that is removed after the post; the PowerShell twin's claim post runs in a child process that rebuilds the fixed claim event from its task and claim ids, so no free text is passed as an argument.
+- **Never sent:** the completion command, the tool input, hook output, task text other than those reasons, file contents or diffs. Copilot has no subagent dispatch hook, so no subagent prompt is ever read.
+- **Local files:** `.stride/.step-sent.<task>.<claim>.<step>` (empty markers, one per step sent). Log lines in `.stride/heartbeat.log` carry `step=claim` or `step=complete` and fixed fields only.
+- **What reaches the model:** nothing. A step event never prints and never blocks the tool call.
+- **Opt-out:** the heartbeat's opt-outs turn it off too.
+
 ## Other network calls
 
 The claim's attachment download, the changed-files upload, the Stop gate and the continuous-mode wait script also call the same API URL; the README describes each. Not all of them keep the token off the command line yet: the changed-files upload and the `after_goal_status` check in `hooks/stride-hook.sh`, and the Stop gate in `hooks/stride-stop-gate.sh`, pass it as a curl `-H` argument, so it is visible in the process list while that bounded call runs.

@@ -731,12 +731,12 @@ Call `PATCH /api/tasks/:id/complete` with ALL required fields:
     "issues_found": 0
   },
   "workflow_steps": [
-    {"name": "explorer",       "dispatched": true,  "duration_ms": 12450},
-    {"name": "planner",        "dispatched": true,  "duration_ms": 8200},
-    {"name": "implementation", "dispatched": true,  "duration_ms": 1820000},
-    {"name": "reviewer",       "dispatched": true,  "duration_ms": 15300, "dispatch_count": 2},
-    {"name": "after_doing",    "dispatched": true,  "duration_ms": 45678},
-    {"name": "before_review",  "dispatched": true,  "duration_ms": 2340}
+    {"name": "explorer", "dispatched": true, "duration_ms": 12450},
+    {"name": "planner", "dispatched": true, "duration_ms": 8200},
+    {"name": "implementation", "dispatched": true, "duration_ms": 1820000},
+    {"name": "reviewer",       "dispatched": true, "duration_ms": 15300, "dispatch_count": 2},
+    {"name": "after_doing", "dispatched": true, "duration_ms": 45678},
+    {"name": "before_review", "dispatched": true, "duration_ms": 2340}
   ]
 }
 ```
@@ -754,7 +754,7 @@ Call `PATCH /api/tasks/:id/complete` with ALL required fields:
 | `before_review_result` | object | `{exit_code, output, duration_ms}` |
 | `explorer_result` | object | `task-explorer` custom agent dispatch result or skip-form — see `stride-completing-tasks` for full shape and skip-reason enum |
 | `reviewer_result` | object | `task-reviewer` custom agent dispatch result or skip-form — see `stride-completing-tasks` for full shape and skip-reason enum |
-| `workflow_steps` | array | Six-entry telemetry array — see **Workflow Telemetry** section below |
+| `workflow_steps` | array | Six entries (**Workflow Telemetry** below). Write it to `.stride/.outcomes-<IDENTIFIER>.json` first: the curl reads it (`stride-completing-tasks`) |
 
 **After a 2xx from `/complete`, remove the claimed-task file.** When the claim proved its own identity, the claim hook copied the task's `data` object to `.stride/.task-<IDENTIFIER>.json` under the project root (README.md, "The claimed-task file"). That copy describes this task alone, so clear it here instead of letting it outlive the work:
 
@@ -888,12 +888,12 @@ A medium-complexity task that exercised every phase:
 
 ```json
 "workflow_steps": [
-  {"name": "explorer",       "dispatched": true, "duration_ms": 12450},
-  {"name": "planner",        "dispatched": true, "duration_ms": 8200},
+  {"name": "explorer", "dispatched": true, "duration_ms": 12450},
+  {"name": "planner", "dispatched": true, "duration_ms": 8200},
   {"name": "implementation", "dispatched": true, "duration_ms": 1820000},
   {"name": "reviewer",       "dispatched": true, "duration_ms": 15300, "dispatch_count": 2},
-  {"name": "after_doing",    "dispatched": true, "duration_ms": 45678},
-  {"name": "before_review",  "dispatched": true, "duration_ms": 2340}
+  {"name": "after_doing", "dispatched": true, "duration_ms": 45678},
+  {"name": "before_review", "dispatched": true, "duration_ms": 2340}
 ]
 ```
 
@@ -903,12 +903,12 @@ A small task with 0-1 key_files that legitimately skipped exploration, planning,
 
 ```json
 "workflow_steps": [
-  {"name": "explorer",       "dispatched": false, "reason": "Decision matrix: small task, 0-1 key_files"},
-  {"name": "planner",        "dispatched": false, "reason": "Decision matrix: small task, 0-1 key_files"},
-  {"name": "implementation", "dispatched": true,  "duration_ms": 620000},
-  {"name": "reviewer",       "dispatched": false, "reason": "Decision matrix: small task, 0-1 key_files"},
-  {"name": "after_doing",    "dispatched": true,  "duration_ms": 38200},
-  {"name": "before_review",  "dispatched": true,  "duration_ms": 1900}
+  {"name": "explorer", "dispatched": false, "reason": "Decision matrix: small task, 0-1 key_files"},
+  {"name": "planner", "dispatched": false, "reason": "Decision matrix: small task, 0-1 key_files"},
+  {"name": "implementation", "dispatched": true, "duration_ms": 620000},
+  {"name": "reviewer", "dispatched": false, "reason": "Decision matrix: small task, 0-1 key_files"},
+  {"name": "after_doing", "dispatched": true, "duration_ms": 38200},
+  {"name": "before_review", "dispatched": true, "duration_ms": 1900}
 ]
 ```
 

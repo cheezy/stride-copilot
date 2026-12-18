@@ -6267,6 +6267,9 @@ function Invoke-G32ClaimPost {
     param([string]$Dir, [string[]]$Commands)
     [IO.File]::WriteAllText((Join-Path $Dir '.stride.md'), "## before_doing`n`n``````bash`n" + ($Commands -join "`n") + "`n```````n")
     Remove-Item -Force (Join-Path $Dir '.stride-env-cache') -ErrorAction SilentlyContinue
+    # (W3332) A claim now also posts its claim step; these cases count only
+    # heartbeats, so the step is marked sent already. Group 34 tests the step.
+    [IO.File]::WriteAllText((Join-Path $Dir '.stride/.step-sent.4242.777.claim'), '')
     $resp = '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}'
     $in = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g32Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $resp } } | ConvertTo-Json -Compress -Depth 5
     return (Invoke-HookScript -InputJson $in -Phase 'post' -ProjectDir $Dir)
@@ -6650,6 +6653,216 @@ Reset-G33
 
 Stop-Job $g33Job -ErrorAction SilentlyContinue
 Remove-Job $g33Job -Force -ErrorAction SilentlyContinue
+
+
+# ============================================================
+# Test Group 34: W3332 -- the step events
+# (a port of stride W3273; mirrors stride's PowerShell Group 54)
+# ============================================================
+# Mirrors bash Group 51 against its own HttpListener stand-in. Copilot has no
+# subagent dispatch hook, so only claim finished and complete started (with
+# the skipped steps) are ever sent. The byte-for-byte comparison with the bash
+# twin is bash 51h; 34a pins the same expected bodies here.
+Write-Host ""
+Write-Host "=== Test Group 34: W3332 step events ==="
+
+$g34Dir = Join-Path $TmpDir 'w3332'
+New-Item -ItemType Directory -Force -Path $g34Dir | Out-Null
+$g34Log = Join-Path $g34Dir 'requests.log'
+$g34Ctl = Join-Path $g34Dir 'control.txt'
+$g34Token = 'g34_fake_tok_9c2d'
+$g34Probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$g34Probe.Start(); $g34Port = $g34Probe.LocalEndpoint.Port; $g34Probe.Stop()
+$g34Api = "http://127.0.0.1:$g34Port"
+Set-Content -LiteralPath $g34Ctl -Value '202 0' -NoNewline
+
+$g34Job = Start-Job -ArgumentList $g34Port, $g34Log, $g34Ctl -ScriptBlock {
+    param($Port, $Log, $Ctl)
+    $l = [System.Net.HttpListener]::new()
+    $l.Prefixes.Add("http://127.0.0.1:$Port/")
+    try {
+        $l.Start()
+        while ($true) {
+            $ctx = $l.GetContext()
+            $req = $ctx.Request
+            $ms = [System.IO.MemoryStream]::new()
+            $req.InputStream.CopyTo($ms)
+            $bytes = $ms.ToArray()
+            $rec = [ordered]@{ method = $req.HttpMethod; path = $req.Url.AbsolutePath
+                ctype = $req.Headers['Content-Type']; ua = $req.Headers['User-Agent']
+                auth = $req.Headers['Authorization']; body = [Text.Encoding]::UTF8.GetString($bytes) }
+            Add-Content -LiteralPath $Log -Value ($rec | ConvertTo-Json -Compress) -Encoding UTF8
+            # Control: "<status> <sleep seconds>".
+            $spec = (Get-Content -LiteralPath $Ctl -Raw).Trim() -split '\s+'
+            $status = [int]$spec[0]
+            $sleep = if ($spec.Count -gt 1) { [double]$spec[1] } else { 0 }
+            if ($sleep -gt 0) { Start-Sleep -Milliseconds ([int]($sleep * 1000)) }
+            $out = if ($status -ge 200 -and $status -lt 300) { '{"directive":null}' } else { '{"error":"claim_released"}' }
+            $ob = [Text.Encoding]::UTF8.GetBytes($out)
+            try {
+                $ctx.Response.StatusCode = $status
+                $ctx.Response.ContentType = 'application/json'
+                $ctx.Response.OutputStream.Write($ob, 0, $ob.Length)
+                $ctx.Response.OutputStream.Close()
+            } catch { }
+        }
+    } catch { } finally { if ($l.IsListening) { $l.Stop() } }
+}
+$null = Wait-ForListener -Port $g34Port
+
+$g34Ver = ''
+foreach ($l in [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '../plugin.json'))) {
+    if ($l -match '^\s*"version"\s*:\s*"([^"]*)"') { $g34Ver = $Matches[1]; break }
+}
+$g34Client = '"client":{"plugin":"stride-copilot","version":"' + $g34Ver + '"}'
+$g34Skips = '{"step":"explorer","state":"skipped","reason_code":"ran_inline","reason":"r"},{"step":"planner","state":"skipped","reason":"no code given"},{"step":"reviewer","state":"skipped","reason":"G34REASONSENTINEL"}'
+$g34ClaimBody = '{"claim_id":777,"events":[{"step":"claim","state":"finished"}],' + $g34Client + '}'
+$g34DoneBody = '{"claim_id":777,"events":[{"step":"complete","state":"started"},' + $g34Skips + '],' + $g34Client + '}'
+$g34Outcomes = '{"workflow_steps":[{"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},{"name":"planner","dispatched":false,"reason":"no code given"},{"name":"implementation","dispatched":true,"duration_ms":5},{"name":"reviewer","dispatched":false,"reason_code":"not_a_code","reason":"G34REASONSENTINEL"},{"name":"after_doing","dispatched":false,"reason":"hook"},{"name":"before_review","dispatched":false,"reason":"hook"}]}'
+$g34Resp = '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{}},"claim_id":777}'
+# The completion call as stride-completing-tasks writes it: the task id is a
+# shell variable and the body is built from the outcomes file.
+$g34Cmd = 'curl -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" -H "Authorization: Bearer $STRIDE_API_TOKEN" -H "Content-Type: application/json" -d "$(jq -n --slurpfile oc "$CLAUDE_PROJECT_DIR/.stride/.outcomes-W9001.json" ''{workflow_steps: $oc[0].workflow_steps}'')" | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"'
+
+function New-G34Project {
+    param([string]$Name, [switch]$Claimed)
+    $d = Join-Path $g34Dir "proj-$Name"
+    if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+    New-Item -ItemType Directory -Force -Path (Join-Path $d '.stride') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $d '.stride.md'), "## before_doing`n``````bash`n```````n")
+    [IO.File]::WriteAllText((Join-Path $d '.stride_auth.md'), "- **API URL:** ``$g34Api```n- **API Token:** ``$g34Token```n")
+    [IO.File]::WriteAllText((Join-Path $d '.stride/.outcomes-W9001.json'), $g34Outcomes)
+    if ($Claimed) {
+        [IO.File]::WriteAllText((Join-Path $d '.stride-env-cache'), "AGENT_NAME='Claude Opus 5.5'`nTASK_ID='4242'`nTASK_IDENTIFIER='W9001'`nTASK_CLAIM_ID='777'`n")
+    }
+    return $d
+}
+function Invoke-G34Claim {
+    param([string]$Dir, [string]$Resp = $g34Resp)
+    $in = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g34Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $Resp } } | ConvertTo-Json -Compress -Depth 5
+    return (Invoke-HookScript -InputJson $in -Phase 'post' -ProjectDir $Dir)
+}
+function Invoke-G34Complete {
+    param([string]$Dir, [string]$Cmd = $g34Cmd)
+    $in = @{ session_id = 's'; tool_input = @{ command = $Cmd } } | ConvertTo-Json -Compress -Depth 5
+    return (Invoke-HookScript -InputJson $in -Phase 'pre' -ProjectDir $Dir)
+}
+function Get-G34Count { if (Test-Path -LiteralPath $g34Log) { @(Get-Content -LiteralPath $g34Log).Count } else { 0 } }
+function Wait-G34 {
+    param([int]$N, [int]$Tenths = 60)
+    for ($i = 0; $i -lt $Tenths -and (Get-G34Count) -lt $N; $i++) { Start-Sleep -Milliseconds 100 }
+    return (Get-G34Count)
+}
+function Get-G34Quiet { Start-Sleep -Milliseconds 2500; return (Get-G34Count) }
+function Get-G34Bodies { if (Test-Path -LiteralPath $g34Log) { @(Get-Content -LiteralPath $g34Log | ForEach-Object { ($_ | ConvertFrom-Json).body }) } else { @() } }
+function Get-G34Last {
+    if (Test-Path -LiteralPath $g34Log) { $all = @(Get-Content -LiteralPath $g34Log); if ($all.Count -gt 0) { return ($all[-1] | ConvertFrom-Json) } }
+    return [pscustomobject]@{ method = ''; path = ''; ctype = ''; ua = ''; auth = ''; body = '' }
+}
+function Reset-G34 { param([string]$Ctl = '202 0') Remove-Item -Force $g34Log -ErrorAction SilentlyContinue; Set-Content -LiteralPath $g34Ctl -Value $Ctl -NoNewline }
+
+# 34a (rows 0 and 3): claim finished in the background, then complete started
+# with the skipped steps from the outcomes file, once each.
+Reset-G34
+$g34D = New-G34Project 'a'
+$g34R = Invoke-G34Claim $g34D
+Assert-Eq "34a: the claim hook exits 0" '0' ([string]$g34R.ExitCode)
+Assert-Eq "34a: one claim post" '1' ([string](Wait-G34 1))
+$g34L = Get-G34Last
+Assert-Eq "34a: POST to the task's activity, with the token, JSON and the curl-like agent" "POST /api/tasks/4242/activity|Bearer $g34Token|application/json|curl/8.0 (stride-heartbeat)" "$($g34L.method) $($g34L.path)|$($g34L.auth)|$($g34L.ctype)|$($g34L.ua)"
+Assert-Eq "34a: the claim body is the bash twin's, byte for byte" $g34ClaimBody ([string]$g34L.body)
+Assert-Eq "34a: the claim's sent marker is kept" 'True' ([string](Test-Path (Join-Path $g34D '.stride/.step-sent.4242.777.claim')))
+$g34R = Invoke-G34Complete $g34D
+Assert-Eq "34a: the completion hook exits 0" '0' ([string]$g34R.ExitCode)
+Assert-Eq "34a: complete started is posted before the hook returns" '2' ([string](Get-G34Count))
+Assert-Eq "34a: with the skips from the outcomes file, in payload order" $g34DoneBody ([string](Get-G34Last).body)
+$null = Invoke-G34Complete $g34D
+$null = Invoke-G34Claim $g34D
+Assert-Eq "34a: a second claim and completion of the same pair send nothing more" '2' ([string](Get-G34Quiet))
+
+# 34b: the hook steps, an unknown reason_code and the sentinels.
+$g34All = (Get-G34Bodies) -join "`n"
+Assert-Eq "34b: no hook step is ever sent" 'False' ([string]($g34All -match '"step":"(before_doing|after_doing|before_review|after_review)"'))
+Assert-Eq "34b: an unknown reason_code is dropped and the reason kept" 'False|True' "$($g34All.Contains('not_a_code'))|$($g34All.Contains('G34REASONSENTINEL'))"
+Assert-Eq "34b: no step body names an agent or carries the token" 'False|False' "$($g34All.Contains('agent_name'))|$($g34All.Contains($g34Token))"
+
+# 34c: no outcomes file sends complete started alone; a numeric stem is read too.
+Reset-G34
+$g34D = New-G34Project 'c' -Claimed
+Remove-Item -Force (Join-Path $g34D '.stride/.outcomes-W9001.json')
+$null = Invoke-G34Complete $g34D
+Assert-Eq "34c: no outcomes file sends complete started alone" ('{"claim_id":777,"events":[{"step":"complete","state":"started"}],' + $g34Client + '}') ([string](Get-G34Last).body)
+Reset-G34
+$g34D = New-G34Project 'c2' -Claimed
+Move-Item (Join-Path $g34D '.stride/.outcomes-W9001.json') (Join-Path $g34D '.stride/.outcomes-4242.json')
+$null = Invoke-G34Complete $g34D
+Assert-Eq "34c: the numeric stem is read when the identifier's file is missing" $g34DoneBody ([string](Get-G34Last).body)
+
+# 34d: what is not a completion of the cached claim sends nothing.
+Reset-G34
+$g34D = New-G34Project 'd' -Claimed
+$null = Invoke-G34Complete $g34D ($g34Cmd -replace '\$TASK_ID/complete', '5151/complete')
+$null = Invoke-G34Complete $g34D ($g34Cmd -replace '\$TASK_ID/complete', '$OTHER/complete')
+$null = Invoke-G34Complete $g34D ($g34Cmd -replace '/complete', '/mark_reviewed')
+$null = Invoke-G34Complete $g34D 'echo /api/tasks/x'
+Assert-Eq "34d: another task's id, an unknown variable, mark_reviewed and a non-API command send nothing" '0' ([string](Get-G34Quiet))
+$null = Invoke-G34Complete $g34D ($g34Cmd -replace '\$TASK_ID/complete', '4242/complete')
+Assert-Eq "34d: the cached task's literal id sends" '1' ([string](Wait-G34 1))
+Reset-G34
+$g34D = New-G34Project 'd2'
+$null = Invoke-G34Claim $g34D '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress","complexity":"small","priority":"high"}}'
+Assert-Eq "34d: a claim with no claim_id sends nothing" '0' ([string](Get-G34Quiet))
+
+# 34e (row 2): each opt-out sends nothing.
+foreach ($g34Off in @('0', 'false', 'off', 'no')) {
+    Reset-G34
+    $g34D = New-G34Project "e-$g34Off"
+    $env:STRIDE_LIVE_REPORTING = $g34Off
+    try { $null = Invoke-G34Claim $g34D; $null = Invoke-G34Complete $g34D } finally { Remove-Item Env:STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue }
+    Assert-Eq "34e: STRIDE_LIVE_REPORTING=$g34Off sends no step event and marks nothing" '0|False' "$(Get-G34Quiet)|$(Test-Path (Join-Path $g34D '.stride/.step-sent.4242.777.complete'))"
+}
+Reset-G34
+$g34D = New-G34Project 'e-file' -Claimed
+[IO.File]::WriteAllText((Join-Path $g34D '.stride.md'), "live_reporting: off`n`n## before_doing`n``````bash`n```````n")
+$null = Invoke-G34Complete $g34D
+Assert-Eq "34e: a live_reporting: off line sends nothing" '0' ([string](Get-G34Quiet))
+foreach ($g34F in @('.heartbeat-stopped', '.heartbeat-completed')) {
+    Reset-G34
+    $g34D = New-G34Project "e$g34F" -Claimed
+    [IO.File]::WriteAllText((Join-Path $g34D ".stride/$g34F"), "4242:777`n")
+    $null = Invoke-G34Complete $g34D
+    Assert-Eq "34e: a pair in $g34F sends nothing" '0' ([string](Get-G34Quiet))
+}
+
+# 34f (row 2): a hanging server never fails or holds the completion past 2 s.
+Reset-G34
+$g34D = New-G34Project 'f-base' -Claimed
+$g34Sw = [Diagnostics.Stopwatch]::StartNew(); $null = Invoke-G34Complete $g34D; $g34Sw.Stop()
+$g34Base = $g34Sw.ElapsedMilliseconds
+Reset-G34 '202 5'
+$g34D = New-G34Project 'f' -Claimed
+$g34Sw = [Diagnostics.Stopwatch]::StartNew(); $g34R = Invoke-G34Complete $g34D; $g34Sw.Stop()
+Assert-Eq "34f: exit 0, and the post adds at most its 2-second limit ($($g34Sw.ElapsedMilliseconds) ms against $g34Base ms)" '0|True' "$($g34R.ExitCode)|$(($g34Sw.ElapsedMilliseconds - $g34Base) -lt 3500)"
+Start-Sleep -Seconds 4
+Reset-G34 '409 0'
+$g34D = New-G34Project 'f-409' -Claimed
+$g34R = Invoke-G34Complete $g34D
+Assert-Eq "34f: a 409 never fails the completion hook" '0' ([string]$g34R.ExitCode)
+
+# 34g: Copilot has no dispatch hook: no agent-step phase is registered or run.
+$g34Hooks = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'hooks.json'))
+Assert-Eq "34g: hooks.json registers no agent-step phase" 'False' ([string]($g34Hooks -match '"[^"]*agent-step[^"]*"\s*\]|stride-hook\.(sh|ps1)\s+agent-step'))
+$g34Src = [IO.File]::ReadAllText($HookScript)
+Assert-Eq "34g: the PowerShell hook dispatches no agent-step phase" 'False' ([string]$g34Src.Contains("`$Phase -eq 'agent-step'"))
+Reset-G34
+$g34D = New-G34Project 'g' -Claimed
+$g34In = '{"session_id":"s","tool_name":"task","tool_input":{"subagent_type":"stride:task-explorer","prompt":"x"}}'
+$null = Invoke-HookScript -InputJson $g34In -Phase 'agent-step' -ProjectDir $g34D
+Assert-Eq "34g: an agent-step phase, if one were run, sends nothing" '0' ([string](Get-G34Quiet))
+Reset-G34
+
+Stop-Job $g34Job -ErrorAction SilentlyContinue
+Remove-Job $g34Job -Force -ErrorAction SilentlyContinue
 
 
 # ============================================================
