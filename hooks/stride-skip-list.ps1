@@ -82,9 +82,7 @@ function Get-SkipLive {
         # NUL, U+00AD, U+200B and U+FEFF, which bash's exact match rejects (W3324).
         if (-not [string]::Equals($f[0], $me, [StringComparison]::Ordinal)) { continue }
         if (-not (Test-SkipIdent $f[1])) { continue }
-        $reasonOk = $false
-        foreach ($r in $SkipReasons) { if ([string]::Equals($r, $f[2], [StringComparison]::Ordinal)) { $reasonOk = $true } }
-        if (-not $reasonOk) { continue }
+        if (-not (Test-SkipReason $f[2])) { continue }
         if (-not (Test-SkipEpoch $f[3]) -or -not (Test-SkipEpoch $f[4])) { continue }
         $recheck = [long]$f[3]
         if ($recheck -ne 0 -and $recheck -le $now) { continue }
@@ -116,11 +114,20 @@ function Get-SkipDefaultRecheck {
     return '0'
 }
 
+# One of the reason vocabulary, compared ordinally as bash's exact match does.
+function Test-SkipReason {
+    param([string]$Value)
+    foreach ($r in $SkipReasons) { if ([string]::Equals($r, $Value, [StringComparison]::Ordinal)) { return $true } }
+    return $false
+}
+
 function Invoke-SkipAdd {
     param([string]$Id, [string]$Reason, [string]$RecheckArg)
     $Id = $Id.ToUpperInvariant()
     if (-not (Test-SkipIdent $Id)) { Exit-SkipLine -Line $SkipUsage -Code 2 }
-    if ($SkipReasons -cnotcontains $Reason) { Exit-SkipLine -Line $SkipUsage -Code 2 }
+    # Ordinal (W3327): -cnotcontains compares by culture and would accept a
+    # reason carrying an ignorable code point such as U+00AD.
+    if (-not (Test-SkipReason $Reason)) { Exit-SkipLine -Line $SkipUsage -Code 2 }
     if (-not $RecheckArg) { $RecheckArg = Get-SkipDefaultRecheck -Reason $Reason }
     $now = Get-SkipNow
     $recheck = $null

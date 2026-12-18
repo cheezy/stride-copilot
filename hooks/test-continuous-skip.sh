@@ -130,7 +130,7 @@ run_suite() {
     run_skip sess-A add "$bad" failed
     assert_eq "[$tag] add refuses identifier <$bad>" "$USAGE|2" "$OUT|$RC"
   done
-  for bad in "pwned" "FAILED" "dirty_tree" ""; do
+  for bad in "pwned" "FAILED" "dirty_tree" "fai$(printf '\xC2\xAD')led" ""; do
     run_skip sess-A add W30 "$bad"
     assert_eq "[$tag] add refuses reason <$bad>" "$USAGE|2" "$OUT|$RC"
   done
