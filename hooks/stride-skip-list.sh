@@ -23,7 +23,8 @@
 #
 # Reasons: failed review_blocked abandoned hook_blocked not_implementable
 #          claim_blocked waiting_external
-# Recheck: `+N` seconds (1..86400) or an absolute epoch in (now, now+86400].
+# Recheck: `+N` seconds (1..86400), an absolute epoch in (now, now+86400],
+#          or `0` for the rest of the session.
 #          Omitted: waiting_external +3600, claim_blocked +900,
 #          every other reason 0, which means "for the rest of this session".
 #
@@ -38,6 +39,7 @@
 #   | list                         | none                         | `<ID> <reason> <recheck>` | 0    |
 #   | exclude                      | none                         | `W1,W2` or nothing        | 0    |
 #   | clear                        | removes the file             | cleared                   | 0    |
+#   | clear, file cannot be removed| nothing removed              | not cleared               | 0    |
 #   | bad arguments                | none                         | usage: …                  | 2    |
 #
 # An entry is LIVE when its session_id equals the current one, every field is
@@ -63,6 +65,12 @@
 # dispatcher mode, and no .stride.md walk for the project root (see below).
 
 set -u
+
+# The C locale (W3327): under a UTF-8 locale bash's [A-Za-z] matches by
+# collation and accepts letters such as É or ß, which the server's exclude
+# rule refuses with a 422. Every value this helper handles is ASCII.
+LC_ALL=C
+export LC_ALL
 
 # Project root: CLAUDE_PROJECT_DIR, else the working directory — the same rule
 # stride-continuous.sh and stride-wait.sh use, so the skip file always sits
@@ -228,6 +236,12 @@ EOF
 
 cmd_clear() {
   rm -f "$SKIP_FILE" 2>/dev/null
+  # A file that is still there was not cleared: say so (W3327), so Step 0
+  # never trusts a list it could not empty.
+  if [ -e "$SKIP_FILE" ]; then
+    echo "stride-skip-list: could not remove .stride/.session-skip" >&2
+    finish 'not cleared' 0
+  fi
   finish cleared 0
 }
 

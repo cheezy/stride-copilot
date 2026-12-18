@@ -13,7 +13,7 @@
 # tab-separated fields <session_id> <IDENTIFIER> <reason> <recheck|0>
 # <added>; `add` prints `added` (or `not added`), `list` one
 # `<ID> <reason> <recheck>` line per live entry, `exclude` one comma line or
-# nothing, `clear` prints `cleared`, and a bad argument prints `usage: ...`
+# nothing, `clear` prints `cleared` (or `not cleared`), and a bad argument prints `usage: ...`
 # and exits 2.
 #
 # Dot-sourcing this file defines Get-SkipLive and Format-SkipExclude without
@@ -192,6 +192,11 @@ if ($MyInvocation.InvocationName -ne '.') {
         'clear' {
             if ($args.Count -ne 1) { Exit-SkipLine -Line $SkipUsage -Code 2 }
             Remove-Item -LiteralPath $SkipFile -Force -ErrorAction SilentlyContinue
+            # A file that is still there was not cleared (W3327).
+            if (Test-Path -LiteralPath $SkipFile) {
+                [Console]::Error.WriteLine('stride-skip-list: could not remove .stride/.session-skip')
+                Exit-SkipLine -Line 'not cleared' -Code 0
+            }
             Exit-SkipLine -Line 'cleared' -Code 0
         }
         default { Exit-SkipLine -Line $SkipUsage -Code 2 }

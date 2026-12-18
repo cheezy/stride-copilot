@@ -14,6 +14,12 @@ All notable changes to this project will be documented in this file.
 - **The agentStop gate never names a skipped task claimable** (W3327, a port of stride W3324). After a `needs_review=false` completion, while this session's `.stride/.continuous-mode` is present, `hooks/stride-stop-gate.sh` and `.ps1` send the skip list as `exclude=` on their `/next` check, ask once more without it on a 422, and permit rather than block when the answer names a skipped task, before the re-block budget is spent. With no skip file, or no continuous-mode file of this session's, the request is the one the gate always made. `hooks/test-stride-stop-gate.sh` gains the skip-list cases for both halves.
 - **The continuous-mode canon entries move to v2.** `continuous-mode-opt-in`, `wait-script-contract` and `continuous-waiting-state` in `skills/stride-workflow/optional-continuous-mode.md` now carry v2, with the skip list, the skip dispositions and "a skip is not a terminal state". Test Group 46 in `hooks/test-stride-hook.sh` and `.ps1` pins the new versions and the new hook files.
 
+### Fixed (beyond the canon at 34838b6)
+
+- **The skip helpers refuse what the server would refuse** (W3327). `hooks/stride-skip-list.sh` runs in the C locale, so under a UTF-8 locale bash's `[A-Za-z]` no longer accepts letters such as `É` or `ß` that would make `/next` answer 422 and drop the whole list; the wait and gate guards spell their character set out instead of using a range. `hooks/stride-skip-list.ps1` compares the reason ordinally, as its reader already did.
+- **`clear` says when it could not clear** (W3327). Both helpers print `not cleared` when the skip file is still there after the remove, and the skill's Step 0 clears the list as its own step in every session, on or off.
+- **The skip procedure stops instead of looping on a failed skip** (W3327). `optional-continuous-mode.md` now says to stop when `add` prints `not added`, and when a stash fails or a tree (a nested repository included, each stashed on its own) still has changes afterwards, so the next task never starts on this task's edits. `add` documents its `0` recheck.
+
 ### Not carried from stride W3323 to W3325
 
 - **The running-subagent permit** in the Stop gate (stride W3324): this port has no task runner and no dispatcher mode, and Copilot's agentStop input names no running agents, so no runner can be working while the gate runs.

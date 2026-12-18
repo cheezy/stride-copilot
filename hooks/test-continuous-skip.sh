@@ -130,6 +130,12 @@ run_suite() {
     run_skip sess-A add "$bad" failed
     assert_eq "[$tag] add refuses identifier <$bad>" "$USAGE|2" "$OUT|$RC"
   done
+  # Under a UTF-8 locale bash's [A-Za-z] matches by collation (W3327): a
+  # non-ASCII letter must still be refused, as the server's exclude rule does.
+  for bad in "$(printf 'W\xC3\x9F9')" "$(printf '\xC3\x891')" "$(printf '\xEF\xBC\xB71')"; do
+    LC_ALL=en_US.UTF-8 run_skip sess-A add "$bad" failed
+    assert_eq "[$tag] add refuses a non-ASCII identifier under a UTF-8 locale" "$USAGE|2" "$OUT|$RC"
+  done
   for bad in "pwned" "FAILED" "dirty_tree" "fai$(printf '\xC2\xAD')led" ""; do
     run_skip sess-A add W30 "$bad"
     assert_eq "[$tag] add refuses reason <$bad>" "$USAGE|2" "$OUT|$RC"
@@ -233,6 +239,34 @@ run_suite() {
   assert_eq "[$tag] malformed lines: exit" 0 "$RC"
   run_skip sess-A list
   assert_eq "[$tag] malformed lines: list shows only the valid entries" "W7 failed 0|W8 abandoned 0" "$(printf '%s' "$OUT" | tr '\n' '|')"
+
+  # --- an explicit recheck of 0: the rest of the session (W3327) -------------
+  new_project
+  run_skip sess-A add W31 waiting_external 0
+  assert_eq "[$tag] add takes an explicit recheck of 0" "added|0" "$OUT|$RC"
+  assert_eq "[$tag] recheck 0 is stored as 0" "W31 waiting_external 0" "$(run_skip sess-A list; printf '%s' "$OUT")"
+
+  # --- a non-ASCII identifier in the file is never read (W3327) -------------
+  new_project
+  mkdir -p "$PROJ/.stride"
+  line sess-A "$(printf '\xC3\x891')" failed 0 "$NOW"
+  line sess-A W40 failed 0 "$NOW"
+  LC_ALL=en_US.UTF-8 run_skip sess-A exclude
+  assert_eq "[$tag] a non-ASCII identifier in the file is never excluded" "W40" "$OUT"
+
+  # --- a skip file clear cannot remove prints not cleared (W3327) -----------
+  new_project
+  run_skip sess-A add W41 failed
+  chmod 500 "$PROJ/.stride"
+  run_skip sess-A clear
+  chmod 700 "$PROJ/.stride"
+  assert_eq "[$tag] clear that cannot remove the file prints not cleared" "not cleared|0" "$OUT|$RC"
+  assert_true "[$tag] Step 0 of continuous mode reads not cleared" \
+    grep -q 'prints `not cleared`' "$CONT_DOC"
+  assert_true "[$tag] a skip that prints not added stops the loop" \
+    grep -q 'If it prints `not added`, the task is not excluded' "$CONT_DOC"
+  assert_true "[$tag] a stash that leaves a tree dirty stops the loop" \
+    grep -q 'If a stash fails, or a tree still has changes, stop rather than go on' "$CONT_DOC"
 
   # --- "a missing or empty skip file prints nothing" -----------------------
   new_project

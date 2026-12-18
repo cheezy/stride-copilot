@@ -642,7 +642,8 @@ if [ "$GATE_MODE" != "held" ] && [ -f "$SKIP_FILE" ] && [ -f "$CONTINUOUS_MODE_F
   fi
   if [ -n "$_skip_sid" ]; then
     _excl=$(CLAUDE_SESSION_ID="$_skip_sid" CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" exclude 2>/dev/null || printf '')
-    case "$_excl" in *[!A-Za-z0-9,]*) _excl='' ;; esac
+    # Spelled out, not a range: a range matches by locale collation (W3327).
+    case "$_excl" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789,]*) _excl='' ;; esac
   fi
 fi
 [ -z "$_excl" ] || _req_url="$_req_url&exclude=$_excl"

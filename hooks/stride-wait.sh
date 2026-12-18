@@ -266,8 +266,9 @@ poll_once() {
   if [ "$MODE" = ready ] && [ "$NO_EXCLUDE" = 0 ] && [ -f "$SKIP_FILE" ]; then
     EXCL=$(CLAUDE_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" exclude 2>/dev/null)
     # Identifiers and commas only, or nothing: a stray value must never
-    # reach the URL, where the server would answer it with a 422.
-    case "$EXCL" in *[!A-Za-z0-9,]*) EXCL='' ;; esac
+    # reach the URL, where the server would answer it with a 422. The set is
+    # spelled out, not a range: a range matches by locale collation (W3327).
+    case "$EXCL" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789,]*) EXCL='' ;; esac
     [ -z "$EXCL" ] || _path="$_path&exclude=$EXCL"
   fi
   http_get "$_path" "$_max"
