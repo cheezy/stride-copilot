@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.53.0] - 2026-12-18
+
 ### Added
 
 - **Continuous mode skips a task it cannot finish and goes on** (W3327, a port of stride W3323 and the skip-list half of W3324). A task-level failure in continuous mode (tests you cannot make pass, a blocking hook you could not clear, a review you cannot complete, a task too sparse to implement, a confirm read that disagrees, the same claim failing twice, or a task waiting on something outside the session) no longer stops the loop: the agent adds the task to the session's skip list with the new `hooks/stride-skip-list.sh` and its PowerShell twin `hooks/stride-skip-list.ps1` (`add`, `list`, `exclude`, `clear`; `.stride/.session-skip`, one tab-separated line of session id, identifier, reason, recheck and added times, never task content or a token), unclaims it, stashes its half-done work with `git stash push --include-untracked`, reports one line and returns to Step 1. `waiting_external` is offered again after an hour and `claim_blocked` after 15 minutes. Only a session-wide error (401 or 403, an API it cannot reach, missing configuration) or the user's stop ends the loop. Step 0 clears the skip list in every session. The helpers are stride's at 34838b6 with this port's project root (`CLAUDE_PROJECT_DIR`, else the working directory, the rule `stride-continuous.sh` and `stride-wait.sh` already use, so all of them read one `.stride/`). The new `hooks/test-continuous-skip.sh` covers both helpers, both wait scripts' `exclude=` and the doc parity of the dispositions.
