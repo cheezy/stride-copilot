@@ -262,7 +262,7 @@ run_suite() {
   chmod 700 "$PROJ/.stride"
   assert_eq "[$tag] clear that cannot remove the file prints not cleared" "not cleared|0" "$OUT|$RC"
   assert_true "[$tag] Step 0 of continuous mode reads not cleared" \
-    grep -q 'prints `not cleared`' "$CONT_DOC"
+    grep -q 'If it prints `not cleared`, an earlier session' "$CONT_DOC"
   assert_true "[$tag] a skip that prints not added stops the loop" \
     grep -q 'If it prints `not added`, the task is not excluded' "$CONT_DOC"
   assert_true "[$tag] a stash that leaves a tree dirty stops the loop" \
