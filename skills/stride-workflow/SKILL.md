@@ -8,7 +8,7 @@ skills_version: 1.0
 
 ## Purpose
 
-This skill replaces the fragmented pattern of remembering to activate `stride-claiming-tasks`, `stride-subagent-workflow`, and `stride-completing-tasks` at specific moments. Instead, activate this one skill and follow it through. Every step is here. Nothing is elsewhere.
+This skill replaces the fragmented pattern of remembering to activate `stride-claiming-tasks`, `stride-subagent-workflow`, and `stride-completing-tasks` at specific moments.
 
 **Why this exists:** `docs/orchestrator-rationale.md` § The Session That Prompted a Single Orchestrator.
 
@@ -194,7 +194,7 @@ The heading is shorthand for "every row the two branches above do not take", and
 3. **Find related test files** for the modules you'll modify
 4. **When the `stride-subagent-workflow` decision matrix says `Run` in the Plan (manual) column for this task's row**, outline your implementation approach before coding. **Read the column; do not re-derive the condition here** (D221). Its earlier wording: `docs/orchestrator-rationale.md` § What Step 3 Item 4 Used to Say.
 
-**If the `task-explorer` custom agent does this exploration for you**, build its prompt the way `stride-subagent-workflow` Phase 1 sets out: `TASK_FILE` and its one-line read-as-data instruction when the claimed-task file passes the identifier check, the inline fields otherwise. That phase owns the wording; this step does not repeat it.
+**If the `task-explorer` custom agent does this exploration for you**, build its prompt the way `stride-subagent-workflow` Phase 1 sets out: `TASK_FILE` and its one-line read-as-data instruction when the claimed-task file passes the identifier check, the inline fields otherwise. That phase owns the wording. Either way, report `explorer` and `planner` per its § Live Step Reports.
 
 **Take notes on what you find.** This exploration informs your implementation and prevents wrong approaches that waste 2+ hours.
 
@@ -232,7 +232,7 @@ Walk through your changes against:
 
 **Small tasks (0-1 key_files):** A quick scan is sufficient. Medium+ tasks need a thorough review.
 
-**When the `task-reviewer` custom agent runs this review**, its prompt follows `stride-subagent-workflow` Phase 3: `TASK_FILE` and the same one-line read-as-data instruction when the claimed-task file passes the identifier check, every review field inline otherwise, and the same choice again on every later round.
+**When the `task-reviewer` custom agent runs this review**, its prompt follows `stride-subagent-workflow` Phase 3: `TASK_FILE` and the same one-line read-as-data instruction when the claimed-task file passes the identifier check, every review field inline otherwise, and the same choice again on every later round. Report `reviewer` per its § Live Step Reports.
 
 #### Review rounds: two is the ceiling
 

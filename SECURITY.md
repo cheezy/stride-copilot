@@ -34,14 +34,14 @@ While no task is claimed, the same `heartbeat` and `heartbeat-post` phases, and 
 
 ## The step events
 
-While a task is claimed, the claim's PostToolUse hook and the completion's PreToolUse hook (once `## after_doing` has passed) each post one step event (W3332, a port of stride W3273 and W3274).
+While a task is claimed, the claim's and completion's Bash hooks, the `.stride.md` section runner and the `step` command the workflow skills run each post step events (W3332 and W3283, a port of stride W3273, W3274 and W3280).
 
-- **Request:** `POST /api/tasks/<id>/activity` with the heartbeat's headers, hosts, token handling and limits, and the body `{"claim_id":<n>,"events":[...],"client":{"plugin":"stride-copilot","version":"<v>"}}`. The events are `claim` `finished`, or `complete` `started` followed by `skipped` events for the explorer, planner, implementation and reviewer steps the completion's `workflow_steps` marks as not dispatched. No `agent_name` is sent.
-- **The only free text is each skipped step's `reason`,** read from `.stride/.outcomes-<IDENTIFIER>.json`, the file the completion's own payload is built from, cut to 200 characters. `reason_code` is sent only when it is one of six fixed values. A symlinked outcomes file or `.stride/` directory is never read.
-- **The body never reaches a command line.** It goes to curl from a `0600` file under `.stride/` that is removed after the post; the PowerShell twin's claim post runs in a child process that rebuilds the fixed claim event from its task and claim ids, so no free text is passed as an argument.
-- **Never sent:** the completion command, the tool input, hook output, task text other than those reasons, file contents or diffs. Copilot has no subagent dispatch hook, so no subagent prompt is ever read.
-- **Local files:** `.stride/.step-sent.<task>.<claim>.<step>` (empty markers, one per step sent). Log lines in `.stride/heartbeat.log` carry `step=claim` or `step=complete` and fixed fields only.
-- **What reaches the model:** nothing. A step event never prints and never blocks the tool call.
+- **Request:** `POST /api/tasks/<id>/activity` with the heartbeat's headers, hosts, token handling and limits (plain http only to a loopback API), and the body `{"claim_id":<n>,"events":[...],"client":{"plugin":"stride-copilot","version":"<v>"}}`. The events are `claim` `finished`; `complete` `started` with `skipped` events for the steps the completion's `workflow_steps` marks as not dispatched; `explorer`, `planner` and `reviewer` `started` and `finished`; and `after_doing` and `before_review` outcomes (`started`, `finished` or `failed`, with `attempt`, `duration_ms` and `reason_code` `timed_out`). No `agent_name` is sent.
+- **Free text is two things only.** A skipped step's `reason`, read from `.stride/.outcomes-<IDENTIFIER>.json` (never through a symlink), and a failed hook's `failed_command`, each cut to 200 characters. **The failing command line can hold a secret**: it is sent as written in `.stride.md` and redacted by the server, which can only remove what it recognises. Keep secrets out of hook command lines.
+- **The body never reaches a command line.** It goes to curl from a `0600` file under `.stride/` that is removed after the post; a command line reaches `jq` on stdin; the PowerShell twin's background posts rebuild fixed events in a child process from checked values.
+- **Never sent:** the completion command, the tool input, hook output, task text other than those skip reasons, file contents or diffs. No subagent prompt is read: the port registers no subagent hook, and the `step` command takes two fixed words.
+- **Local files:** `.stride/.step-sent.*` and `.stride/.hook-attempt.*` (empty markers) and `.stride/.agent-step.*` (a start time). Log lines in `.stride/heartbeat.log` carry `step=<name>` and fixed fields only.
+- **What reaches the model:** only the fixed stop message after a 409. A step event never prints and never changes a hook's result.
 - **Opt-out:** the heartbeat's opt-outs turn it off too.
 
 ## Other network calls

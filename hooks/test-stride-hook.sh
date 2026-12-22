@@ -11877,11 +11877,11 @@ fi
 # ============================================================
 # While a task is claimed: claim finished after a claim (Bash post), and
 # complete started plus the skipped steps just before a completion (Bash pre,
-# once ## after_doing has passed). Copilot has no subagent dispatch hook, so no
-# explorer, planner or reviewer event is ever sent: 51d pins that the
-# agent-step phases stride's block carries are never registered and send
-# nothing, and it has no task-runner agent, so stride's 87j has no
-# counterpart. Driven against Group 49's stand-in API. Racing calls wait on
+# once ## after_doing has passed). This port registers no subagent dispatch
+# hook: 51d pins that the agent-step phases stride's block carries are never
+# registered and send nothing (the explorer, planner and reviewer events come
+# from the `step` command, Group 52), and it has no task-runner agent, so
+# stride's 87j has no counterpart. Driven against Group 49's stand-in API. Racing calls wait on
 # their own pids, never a bare `wait`, which would also wait on the server.
 echo ""
 echo "=== Test Group 51: W3332 step events ==="
@@ -12073,7 +12073,11 @@ G51FLOW
   G51_D=$(g51_proj b-fail)
   printf '## after_doing\n\n```bash\nexit 1\n```\n' > "$G51_D/.stride.md"
   g51_complete "$G51_D"
-  assert_eq "51b: a failing after_doing blocks the call and sends nothing" "2|0" "$G51_RC|$(g49_quiet)"
+  # (W3283) The failing section reports its own outcome (Group 52); no
+  # complete step goes out.
+  sleep 1
+  assert_eq "51b: a failing after_doing blocks the call and sends no complete step" "2|0" \
+    "$G51_RC|$(jq -r '.body' "$G49_LOG" 2>/dev/null | grep -c '"step":"complete"' || :)"
   g49_reset
   G51_D=$(g51_proj b2); g51_noclaim "$G51_D"
   printf "TASK_CLAIM_ID='777'\n" >> "$G51_D/.stride-env-cache"
@@ -12118,13 +12122,13 @@ G51FLOW
   g51_complete "$G51_D" & _g51_p1=$!; g51_complete "$G51_D" & _g51_p2=$!; g51_complete "$G51_D" & _g51_p3=$!; wait "$_g51_p1" "$_g51_p2" "$_g51_p3"
   assert_eq "51b: three racing completions send one" "1" "$(g49_quiet)"
 
-  # --- 51d (matrix row 3): Copilot has no dispatch hook ---
+  # --- 51d (matrix row 3): no dispatch hook is registered ---
   assert_eq "51d: stride-copilot: each mapped dispatch sends started then finished with a duration_ms, and other types, no type and no claim send nothing -- no hook entry runs an agent-step phase" \
     "0" "$(grep -c 'agent-step' "$SCRIPT_DIR/hooks.json")"
   assert_eq "51d: and no entry matches a dispatch tool" "0" \
     "$(jq '[.hooks[]?[]? | select((.matcher // "") | test("(?i)agent|task|subagent"))] | length' "$SCRIPT_DIR/hooks.json")"
-  assert_eq "51d: the script never dispatches stride_agent_step_main" "0" \
-    "$(grep -c '^ *stride_agent_step_main \(pre\|post\)' "$HOOK_SCRIPT")"
+  assert_eq "51d: no agent-step phase is dispatched (the step command is Group 52's)" "0" \
+    "$(grep -c '"\$PHASE" = "agent-step' "$HOOK_SCRIPT")"
   g49_reset
   G51_D=$(g51_proj d)
   for _g51_ph in agent-step agent-step-post pre post; do
@@ -12139,7 +12143,7 @@ G51FLOW
   G51_D=$(g51_proj d-noclaim); g51_noclaim "$G51_D"
   g51_complete "$G51_D"
   assert_eq "51d: with no claim id cached a completion sends nothing" "0" "$(g49_quiet)"
-  assert_contains "51d: the README says Copilot has no dispatch hook" "Copilot has no subagent dispatch hook" "$(cat "$SCRIPT_DIR/../README.md")"
+  assert_contains "51d: the README says the port registers no dispatch hook" "stride-copilot registers no subagent dispatch hook" "$(cat "$SCRIPT_DIR/../README.md")"
 
   # --- 51e: a dispatch prompt holding a token is never read, stored or sent ---
   assert_eq "51e: stride-copilot: a dispatch prompt holding a token is never read, stored or sent -- requests" "0" \
@@ -12336,6 +12340,246 @@ G51FLOW
 
   kill "$G51_SRV_PID" 2>/dev/null || :
   wait "$G51_SRV_PID" 2>/dev/null || :
+fi
+
+# ============================================================
+# Test Group 52: W3283 -- hook outcomes and the step command
+# (a port of stride W3280; the step command stands in for stride's Agent hooks)
+# ============================================================
+# Against Group 49's stand-in server, one instance of its own. Outcomes go out
+# from the completion's pre (after_doing) and post (before_review) hooks;
+# `step <name> <state>` is what the workflow skills run.
+echo ""
+echo "=== Test Group 52: W3283 hook outcomes and the step command ==="
+
+G52_DIR="$TMPDIR_TEST/w3283"
+mkdir -p "$G52_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G49_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 52: python3, curl or jq missing, or Group 49 did not run"
+else
+  G49_LOG="$G52_DIR/requests.log"
+  mkdir -p "$G52_DIR/srv/api/tasks/4242"
+  python3 "$G49_DIR/srv.py" "$G52_DIR/srv" "$G52_DIR/port" "$G49_LOG" > /dev/null 2>&1 &
+  G52_SRV_PID=$!
+  for _g52_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G52_DIR/port" ] && break
+    sleep 0.25
+  done
+  G52_API="http://127.0.0.1:$(cat "$G52_DIR/port" 2>/dev/null)"
+  G49_ACT="$G52_DIR/srv/api/tasks/4242/activity"
+  G52_CMD='curl -sS -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" -d @x.json | tee .stride/.last-api-response.json'
+  G52_HOOK="$HOOK_SCRIPT"
+
+  # g52_proj <name> <after_doing command> [before_review command]
+  g52_proj() {
+    local _d="$G52_DIR/proj-$1"
+    rm -rf "$_d"; mkdir -p "$_d/.stride"
+    printf '## after_doing\n\n```bash\n%s\n```\n\n## before_review\n\n```bash\n%s\n```\n' "$2" "${3:-}" > "$_d/.stride.md"
+    printf -- '- **API URL:** `%s`\n- **API Token:** `%s`\n' "$G52_API" "$G49_TOKEN" > "$_d/.stride_auth.md"
+    printf "TASK_ID='4242'\nTASK_IDENTIFIER='W9001'\nTASK_CLAIM_ID='777'\n" > "$_d/.stride-env-cache"
+    printf '%s' "$_d"
+  }
+  g52_pre() {
+    local _t0; _t0=$(g49_now_ms)
+    G52_OUT=$(jq -nc --arg c "$G52_CMD" '{tool_input:{command:$c}}' \
+      | CLAUDE_PROJECT_DIR="$1" bash "$G52_HOOK" pre 2>/dev/null)
+    G52_RC=$?
+    G52_MS=$(( $(g49_now_ms) - _t0 ))
+  }
+  g52_post() { # $1 project, $2 needs_review
+    G52_OUT=$(jq -nc --arg c "$G52_CMD" --argjson n "$2" \
+      '{tool_input:{command:$c},tool_response:{stdout:({data:{id:4242,identifier:"W9001",needs_review:$n},hooks:[]}|tojson)}}' \
+      | CLAUDE_PROJECT_DIR="$1" bash "$G52_HOOK" post 2>/dev/null)
+    G52_RC=$?
+  }
+  g52_step() { G52_OUT=$(CLAUDE_PROJECT_DIR="$1" bash "$G52_HOOK" step "$2" "$3" 2>&1 < /dev/null); G52_RC=$?; }
+  # The events of one step, one compact object a line, durations masked.
+  g52_events() {
+    [ -s "$G49_LOG" ] || return 0
+    jq -r '.body' "$G49_LOG" | jq -c --arg s "$1" '.events[] | select(.step == $s) | if has("duration_ms") then .duration_ms = "N" else . end'
+  }
+
+  # --- 52a: started then finished ---
+  g49_reset
+  G52_D=$(g52_proj a "printf 'OUT%s' SENTINEL")
+  g52_pre "$G52_D"
+  assert_eq "52a: after_doing posts started then finished, attempt 1" \
+    '{"step":"after_doing","state":"started","attempt":1}
+{"step":"after_doing","state":"finished","attempt":1,"duration_ms":"N"}' "$(g52_events after_doing)"
+  assert_eq "52a: the hook passes" "0" "$G52_RC"
+  assert_eq "52a: no output is sent" "0" "$(grep -c OUTSENTINEL "$G49_LOG")"
+
+  # --- 52b: failed with failed_command, a retry is attempt 2, two at once ---
+  g49_reset
+  G52_D=$(g52_proj b "printf 'OUT%s' SENTINEL; exit 3")
+  g52_pre "$G52_D"
+  assert_eq "52b: a failing command still blocks" "2" "$G52_RC"
+  assert_eq "52b: failed carries the command line" \
+    "{\"step\":\"after_doing\",\"state\":\"failed\",\"attempt\":1,\"duration_ms\":\"N\",\"failed_command\":\"printf 'OUT%s' SENTINEL; exit 3\"}" \
+    "$(g52_events after_doing | tail -n 1)"
+  assert_eq "52b: and never its output" "0" "$(grep -c OUTSENTINEL "$G49_LOG")"
+  assert_eq "52b: nothing says complete started" "" "$(g52_events complete)"
+  g52_pre "$G52_D"
+  assert_contains "52b: a retried hook posts the next attempt" '"state":"failed","attempt":2' "$(g52_events after_doing)"
+  g49_reset
+  G52_D=$(g52_proj b2 "true")
+  g52_pre "$G52_D" & _g52_p1=$!; g52_pre "$G52_D" & _g52_p2=$!; wait "$_g52_p1" "$_g52_p2"
+  assert_eq "52b: two outcome posts at once keep their attempts apart" "1 2" \
+    "$(g52_events after_doing | jq -r 'select(.state == "finished") | .attempt' | sort | tr '\n' ' ' | sed 's/ $//')"
+
+  # --- 52c: the 200 cut ---
+  g49_reset
+  G52_D=$(g52_proj c "false $(printf 'word%s_end ' $(seq 10 60))")
+  g52_pre "$G52_D"
+  _g52_fc=$(g52_events after_doing | jq -r 'select(.state == "failed") | .failed_command')
+  assert_eq "52c: failed_command is at most 200 characters" "yes" \
+    "$([ -n "$_g52_fc" ] && [ "${#_g52_fc}" -le 200 ] && echo yes || echo "no (${#_g52_fc})")"
+  assert_eq "52c: and ends on a whole word" "yes" \
+    "$(printf '%s' "$_g52_fc" | grep -qE ' word[0-9]+_end$' && echo yes || echo no)"
+
+  # --- 52d: a timed-out command ---
+  if command -v timeout > /dev/null 2>&1 || command -v gtimeout > /dev/null 2>&1; then
+    g49_reset
+    G52_D=$(g52_proj d "sleep 5")
+    STRIDE_HOOK_TIMEOUT_SECS=1 g52_pre "$G52_D"
+    assert_contains "52d: a timed-out command posts failed with reason_code timed_out" \
+      '"reason_code":"timed_out","failed_command":"sleep 5"' "$(g52_events after_doing)"
+  else
+    echo "  SKIP: 52d: no timeout binary"
+  fi
+
+  # --- 52e: before_review only while the task is held for review ---
+  g49_reset
+  G52_D=$(g52_proj e "true" "true")
+  g52_post "$G52_D" true
+  assert_eq "52e: before_review reports on a needs_review completion" "started finished" \
+    "$(g52_events before_review | jq -r .state | tr '\n' ' ' | sed 's/ $//')"
+  g49_reset
+  G52_D=$(g52_proj e2 "true" "true")
+  g52_post "$G52_D" false
+  assert_eq "52e: and not on a completion that is Done" "" "$(g52_events before_review)"
+
+  # --- 52f: a hanging or failing server ---
+  g49_reset
+  G52_D=$(g52_proj f-base "true"); printf 'live_reporting: off\n' >> "$G52_D/.stride.md"
+  g52_pre "$G52_D"; _g52_base=$G52_MS
+  echo 6 > "$G49_ACT.sleep"
+  G52_D=$(g52_proj f "true")
+  g52_pre "$G52_D"
+  assert_eq "52f: a hanging server never slows a hook beyond 2 seconds" "0|yes" \
+    "$G52_RC|$([ $((G52_MS - _g52_base)) -lt 3500 ] && echo yes || echo "no ($G52_MS against $_g52_base ms)")"
+  rm -f "$G49_ACT.sleep"; sleep 6
+  for _g52_s in 404 500; do
+    g49_reset; echo "$_g52_s" > "$G49_ACT.status"
+    G52_D=$(g52_proj "f-$_g52_s" "true")
+    g52_pre "$G52_D"
+    assert_eq "52f: a $_g52_s never fails the hook" "0" "$G52_RC"
+  done
+
+  # --- 52g: opted out, and no claim id ---
+  g49_reset
+  G52_D=$(g52_proj g "false" "true")
+  STRIDE_LIVE_REPORTING=0 g52_pre "$G52_D"
+  STRIDE_LIVE_REPORTING=0 g52_post "$G52_D" true
+  STRIDE_LIVE_REPORTING=0 g52_step "$G52_D" explorer started
+  assert_eq "52g: STRIDE_LIVE_REPORTING=0 sends nothing" "0" "$(g49_quiet)"
+  printf "TASK_ID='4242'\nTASK_IDENTIFIER='W9001'\n" > "$G52_D/.stride-env-cache"
+  g52_pre "$G52_D"; g52_step "$G52_D" explorer started
+  assert_eq "52g: with no claim id cached nothing is sent" "0" "$(g49_quiet)"
+
+  # --- 52h: a 409 gives the stop message once; before_review gives none ---
+  g49_reset; echo 409 > "$G49_ACT.status"; echo '{"error":"claim_released"}' > "$G49_ACT.body"
+  G52_D=$(g52_proj h "true")
+  g52_pre "$G52_D"
+  assert_eq "52h: the 409 stops after the first post" "1" "$(g49_count)"
+  _g52_n1=$(printf '' | CLAUDE_PROJECT_DIR="$G52_D" bash "$G52_HOOK" heartbeat-post 2>/dev/null)
+  _g52_n2=$(printf '' | CLAUDE_PROJECT_DIR="$G52_D" bash "$G52_HOOK" heartbeat-post 2>/dev/null)
+  assert_eq "52h: a 409 gives the stop message once" "$G49_STOP_JSON|" "$_g52_n1|$_g52_n2"
+  G52_D=$(g52_proj h2 "true" "true")
+  g52_post "$G52_D" true
+  _g52_n1=$(printf '' | CLAUDE_PROJECT_DIR="$G52_D" bash "$G52_HOOK" heartbeat-post 2>/dev/null)
+  assert_eq "52h: a before_review 409 gives no stop message" "" "$_g52_n1"
+  rm -f "$G49_ACT.status" "$G49_ACT.body"
+
+  # --- 52i: the step command ---
+  g49_reset
+  G52_D=$(g52_proj i "true")
+  for _g52_s in explorer planner reviewer; do
+    g52_step "$G52_D" "$_g52_s" started
+    assert_eq "52i: step $_g52_s started exits 0 and prints nothing" "0|" "$G52_RC|$G52_OUT"
+    sleep 0.6
+    g52_step "$G52_D" "$_g52_s" finished
+    sleep 0.6
+    assert_eq "52i: $_g52_s posts started then finished with a duration" \
+      "{\"step\":\"$_g52_s\",\"state\":\"started\"}
+{\"step\":\"$_g52_s\",\"state\":\"finished\",\"duration_ms\":\"N\"}" "$(g52_events "$_g52_s")"
+  done
+  g49_reset
+  G52_D=$(g52_proj i2 "true")
+  g52_step "$G52_D" implementation started; g52_step "$G52_D" explorer done; g52_step "$G52_D" "" ""
+  assert_eq "52i: any other argument sends nothing" "0" "$(g49_quiet)"
+  assert_eq "52i: the Windows delegation forwards every argument" "1" \
+    "$(grep -c 'File "\$PS1_SCRIPT" "\$@"' "$HOOK_SCRIPT")"
+  assert_eq "52i: the workflow's subagent skill runs the step command" "1" \
+    "$(grep -c 'stride-hook.sh" step <explorer|planner|reviewer> <started|finished>' "$SCRIPT_DIR/../skills/stride-subagent-workflow/SKILL.md")"
+
+  # --- 52j: the same bytes as stride and as the PowerShell twin ---
+  # g52_bytes <name> <script> <agent|step> -> the raw bodies of one explorer
+  # started and one failing after_doing (started, failed), durations and the
+  # client block masked.
+  g52_bytes() {
+    local _d _s="$2"
+    g49_reset
+    # A literal id: the reference routes only a numeric completion URL.
+    G52_CMD=${G52_CMD/'$TASK_ID'/4242}
+    _d=$(g52_proj "j-$1" 'echo "q \ é" && false')
+    G52_HOOK="$_s"
+    case "$3" in
+      step) case "$_s" in
+              *.ps1) CLAUDE_PROJECT_DIR="$_d" pwsh -NoProfile -File "$_s" step explorer started > /dev/null 2>&1 < /dev/null ;;
+              *) g52_step "$_d" explorer started ;;
+            esac ;;
+      agent) printf '{"tool_input":{"subagent_type":"stride:task-explorer"},"tool_use_id":""}' \
+               | CLAUDE_PROJECT_DIR="$_d" bash "$_s" agent-step > /dev/null 2>&1 ;;
+    esac
+    g49_wait 1 > /dev/null
+    case "$_s" in
+      *.ps1) jq -nc --arg c "$G52_CMD" '{tool_input:{command:$c}}' | CLAUDE_PROJECT_DIR="$_d" pwsh -NoProfile -File "$_s" pre > /dev/null 2>&1 ;;
+      *) g52_pre "$_d" ;;
+    esac
+    g49_wait 3 > /dev/null
+    G52_HOOK="$HOOK_SCRIPT"
+    jq -r '.body' "$G49_LOG" | sed -e 's/"duration_ms":[0-9]*/"duration_ms":N/' -e 's/"client":.*$//'
+  }
+  _g52_ours=$(g52_bytes ours "$HOOK_SCRIPT" step)
+  assert_eq "52j: three requests to compare" "3" "$(printf '%s\n' "$_g52_ours" | wc -l | tr -d ' ')"
+  if [ -f "$SCRIPT_DIR/../../stride/hooks/stride-hook.sh" ]; then
+    assert_eq "52j: requests match the stride reference bytes" "$_g52_ours" \
+      "$(g52_bytes ref "$SCRIPT_DIR/../../stride/hooks/stride-hook.sh" agent)"
+  else
+    echo "  SKIP: 52j: no stride checkout beside this one"
+  fi
+  if command -v pwsh > /dev/null 2>&1; then
+    assert_eq "52j: requests match the PowerShell twin's bytes" "$_g52_ours" \
+      "$(g52_bytes ps "$SCRIPT_DIR/stride-hook.ps1" step)"
+  else
+    echo "  SKIP: 52j: no pwsh"
+  fi
+
+  # --- 52k: the docs match the porting guide ---
+  _g52_readme=$(cat "$SCRIPT_DIR/../README.md")
+  assert_contains "52k: the README describes the hook outcomes" "**Hook outcomes.**" "$_g52_readme"
+  assert_contains "52k: the README says the failing command line is sent" "**The failing command line is sent.**" "$_g52_readme"
+  assert_contains "52k: the README names the step command" "stride-hook.sh step <explorer|planner|reviewer> <started|finished>" "$_g52_readme"
+  assert_eq "52k: the CHANGELOG's 2.54.0 entry names W3283 for outcomes and step events" "2" \
+    "$(awk '/^## \[2\.54\.0\]/{f=1;next} /^## \[/{f=0} f' "$SCRIPT_DIR/../CHANGELOG.md" | grep -c '^- \*\*.*(W3283')"
+  assert_eq "52k: the workflow skill points to the step reports at Steps 3 and 5" "2" \
+    "$(grep -c 'per its § Live Step Reports' "$SCRIPT_DIR/../skills/stride-workflow/SKILL.md")"
+
+  kill "$G52_SRV_PID" 2>/dev/null || :
+  wait "$G52_SRV_PID" 2>/dev/null || :
 fi
 
 # ============================================================

@@ -175,6 +175,18 @@ function Get-EnvCacheRecords {
 $script:StrideStepReasonCodes = @('decision_matrix_skip', 'ran_inline', 'hook_body_empty',
                                   'subsumed_by_task_spec', 'folded_into_prior_step', 'matrix_deviation')
 $script:StrideHeartbeatInterval = 60
+# (W3280) Hook outcome state for this hook run: the bash twin's
+# STRIDE_ACTIVITY_DOWN, STRIDE_REVIEW_HELD_TID and STRIDE_OUTCOME_*.
+$script:StrideActivityDown = $false
+# The time this hook run's foreground activity posts took together, which
+# share one 2-second budget (Invoke-StrideStepPost), and the last post's time.
+$script:StrideActivitySpentMs = 0
+$script:StrideLastPostMs = 0
+$script:StrideReviewHeldTid = ''
+$script:StrideOutcome = $null
+# (W3283) The task a completion command names, set from Get-CopilotCompleteRoute
+# before the section runs; stride fills the same from its route parser.
+$StrideRoute = $null
 $script:StrideHeartbeatUa = 'curl/8.0 (stride-heartbeat)'
 # (W3189) The fixed stop text, ASCII on purpose (no BOM here, so Windows
 # PowerShell 5.1 would misread an em dash); byte-identical to the bash twin.
@@ -383,18 +395,27 @@ function Send-StrideHeartbeat {
 # step events: the bash twin's stride_heartbeat_send. -Label, optional, is the
 # step a step event reports (claim or complete): its log lines name it, and an
 # accepted step post also refreshes the heartbeat stamp. Never throws.
+# (W3280) -NoNotice: a 409 stops the pair as usual but leaves no stop notice,
+# for a before_review post after a completion. A post that got no answer sets
+# $script:StrideActivityDown, so the rest of this hook run posts no more steps.
+# -TimeoutSec is the request's limit (2 unless Invoke-StrideStepPost lowers it),
+# and $script:StrideLastPostMs the time the request took.
 function Invoke-StrideActivityPost {
-    param([string]$TaskId, [string]$ClaimId, [string]$Body, [string]$Url, [string]$Token, [string]$Label = '')
+    param([string]$TaskId, [string]$ClaimId, [string]$Body, [string]$Url, [string]$Token, [string]$Label = '',
+        [switch]$NoNotice, [int]$TimeoutSec = 2)
     $dir = Join-Path $ProjectDir '.stride'
     $who = if ($Label) { "task=$TaskId step=$Label" } else { "task=$TaskId" }
     $code = '000'
     $text = ''
     $transport = ''
+    if ($TimeoutSec -lt 1 -or $TimeoutSec -gt 2) { $TimeoutSec = 2 }
+    $script:StrideLastPostMs = 0
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     try {
         $resp = Invoke-WebRequest -Uri ($Url + '/api/tasks/' + $TaskId + '/activity') -Method Post `
             -Headers @{ Authorization = 'Bearer ' + $Token } -ContentType 'application/json' `
             -Body ([Text.Encoding]::UTF8.GetBytes($body)) -UserAgent $script:StrideHeartbeatUa `
-            -UseBasicParsing -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
+            -UseBasicParsing -TimeoutSec $TimeoutSec -MaximumRedirection 0 -ErrorAction Stop
         $code = ([int]$resp.StatusCode).ToString()
         $content = $resp.Content
         if ($content -is [byte[]]) { $content = [Text.Encoding]::UTF8.GetString($content) }
@@ -422,6 +443,9 @@ function Invoke-StrideActivityPost {
             $transport = if ($msg -match '(?i)time(d)?[ -]?out|canceled|cancelled') { 'timeout' } else { 'transport' }
         }
     }
+    $sw.Stop()
+    $script:StrideLastPostMs = [long]$sw.ElapsedMilliseconds
+    if ($code -eq '000') { $script:StrideActivityDown = $true }
     $err = ''
     if ($text -match '"error"\s*:\s*"([a-z_]{1,40})"') { $err = $Matches[1] }
     if ($code -match '^2[0-9][0-9]\z') {
@@ -439,7 +463,7 @@ function Invoke-StrideActivityPost {
         }
     } elseif ($code -eq '409') {
         # (W3189) The three claim-gone codes also leave a stop notice.
-        if (Test-HeartbeatStopCode -Code $err) { Write-HeartbeatNotice -TaskId $TaskId -ClaimId $ClaimId -Code $err }
+        if ((-not $NoNotice) -and (Test-HeartbeatStopCode -Code $err)) { Write-HeartbeatNotice -TaskId $TaskId -ClaimId $ClaimId -Code $err }
         try { [IO.File]::WriteAllText((Join-Path $dir '.heartbeat-stopped'), "${TaskId}:${ClaimId}`n") } catch { }
         $e409 = if ($err) { $err } else { 'conflict' }
         Write-HeartbeatLog "$who http=409 error=$e409 stopped"
@@ -725,27 +749,13 @@ function New-StrideStepMarker {
 # (W3274) -Mark names the sent marker, the step by default; '-' makes none.
 # -ChildExtra, an agent step's state and duration ('-' for none), travels to
 # the child, which rebuilds the events from them: no free text on a command line.
+# (W3280) -Review: a before_review outcome after a needs_review completion,
+# which passes the completed-claim gate and whose 409 leaves no stop notice.
 function Invoke-StrideStepPost {
     param([string]$Want, [string]$Step, [string]$Events, [string]$Mode, [string]$WantClaim = '',
-        [string]$Mark = '', [string[]]$ChildExtra = @())
-    if (-not (Test-Path -LiteralPath $StrideMd -PathType Leaf)) { return }
-    if (Test-StrideLiveReportingEnvOff) { return }
-    if (-not (Test-Path -LiteralPath $EnvCache -PathType Leaf)) { return }
-    $c = Read-HeartbeatCache
-    if ($c.TaskId -notmatch '^[0-9]{1,18}\z' -or $c.ClaimId -notmatch '^[0-9]{1,18}\z') { return }
-    if ($Want -and $Want -cne $c.TaskId) { return }
-    if ($WantClaim -and $WantClaim -cne $c.ClaimId) { return }
-    $dir = Join-Path $ProjectDir '.stride'
-    $pair = $c.TaskId + ':' + $c.ClaimId
-    foreach ($f in @('.heartbeat-stopped', '.heartbeat-completed')) {
-        $pf = Join-Path $dir $f
-        if (Test-Path -LiteralPath $pf -PathType Leaf) {
-            $seen = ''
-            try { $seen = ([IO.File]::ReadAllText($pf) -split "`n")[0] } catch { }
-            if ($seen -ceq $pair) { return }
-        }
-    }
-    if (Test-StrideLiveReportingFileOff) { return }
+        [string]$Mark = '', [string[]]$ChildExtra = @(), [switch]$Review)
+    $c = Get-StrideStepPair -Want $Want -WantClaim $WantClaim -Review:$Review
+    if ($null -eq $c) { return }
     $auth = Read-HeartbeatAuth
     if (-not $auth.Url -or -not $auth.Token) { return }
     if (-not $Mark) { $Mark = $Step }
@@ -763,7 +773,49 @@ function Invoke-StrideStepPost {
     # A step post names no agent (the heartbeat already does): it carries the
     # claim id, the events and the plugin version only.
     $body = New-HeartbeatBody -ClaimId $c.ClaimId -Agent '' -Version (Get-StridePluginVersion) -Events $Events
-    Invoke-StrideActivityPost -TaskId $c.TaskId -ClaimId $c.ClaimId -Body $body -Url $auth.Url -Token $auth.Token -Label $Step
+    # (W3280) The foreground posts of one hook run share one 2-second budget:
+    # each may take the whole seconds left of it (at most 2), and once less
+    # than one second is left the run posts no more steps, as in the bash twin.
+    $left = [int][math]::Floor((2000 - $script:StrideActivitySpentMs) / 1000)
+    if ($left -gt 2) { $left = 2 }
+    Invoke-StrideActivityPost -TaskId $c.TaskId -ClaimId $c.ClaimId -Body $body -Url $auth.Url -Token $auth.Token `
+        -Label $Step -NoNotice:$Review -TimeoutSec $left
+    $script:StrideActivitySpentMs += $script:StrideLastPostMs
+    if ((2000 - $script:StrideActivitySpentMs) -lt 1000) { $script:StrideActivityDown = $true }
+}
+
+# (W3280) The gates every step post passes, in the bash twin's
+# stride_step_gate order: a .stride.md, no env opt-out, no post earlier in
+# this hook run that got no answer or used up the 2-second budget, an env cache with numeric task and claim ids
+# matching -Want and -WantClaim when given, a pair no 409 stopped and (unless
+# -Review) no completion recorded, no file opt-out, and an auth file with a URL
+# and token. Returns the cache's TaskId and ClaimId, or $null. Never throws.
+function Get-StrideStepPair {
+    param([string]$Want = '', [string]$WantClaim = '', [switch]$Review)
+    if (-not (Test-Path -LiteralPath $StrideMd -PathType Leaf)) { return $null }
+    if (Test-StrideLiveReportingEnvOff) { return $null }
+    if ($script:StrideActivityDown) { return $null }
+    if (-not (Test-Path -LiteralPath $EnvCache -PathType Leaf)) { return $null }
+    $c = Read-HeartbeatCache
+    if ($c.TaskId -notmatch '^[0-9]{1,18}\z' -or $c.ClaimId -notmatch '^[0-9]{1,18}\z') { return $null }
+    if ($Want -and $Want -cne $c.TaskId) { return $null }
+    if ($WantClaim -and $WantClaim -cne $c.ClaimId) { return $null }
+    $dir = Join-Path $ProjectDir '.stride'
+    $pair = $c.TaskId + ':' + $c.ClaimId
+    $files = @('.heartbeat-stopped', '.heartbeat-completed')
+    if ($Review) { $files = @('.heartbeat-stopped') }
+    foreach ($f in $files) {
+        $pf = Join-Path $dir $f
+        if (Test-Path -LiteralPath $pf -PathType Leaf) {
+            $seen = ''
+            try { $seen = ([IO.File]::ReadAllText($pf) -split "`n")[0] } catch { }
+            if ($seen -ceq $pair) { return $null }
+        }
+    }
+    if (Test-StrideLiveReportingFileOff) { return $null }
+    $auth = Read-HeartbeatAuth
+    if (-not $auth.Url -or -not $auth.Token) { return $null }
+    return $c
 }
 
 # (W3273) The `step-send` child: posts the claim step the parent already
@@ -815,6 +867,14 @@ function Invoke-StrideStepClaim {
                 Remove-Item -Force -LiteralPath $m -ErrorAction SilentlyContinue
             }
         }
+        # (W3283) And the hook outcome attempt files of any other pair, so a new
+        # claim counts its attempts from 1 again.
+        $keepAttempt = '.hook-attempt.' + $TaskId + '.' + $ClaimId + '.'
+        foreach ($m in [IO.Directory]::GetFiles($dir, '.hook-attempt.*')) {
+            if (-not ([IO.Path]::GetFileName($m)).StartsWith($keepAttempt, [StringComparison]::Ordinal)) {
+                Remove-Item -Force -LiteralPath $m -ErrorAction SilentlyContinue
+            }
+        }
         foreach ($m in [IO.Directory]::GetFiles($dir, '.agent-child.*')) {
             Remove-Item -Force -LiteralPath $m -ErrorAction SilentlyContinue
         }
@@ -836,16 +896,118 @@ function Invoke-StrideStepComplete {
     Invoke-StrideStepPost -Want $TaskId -Step 'complete' -Events $events -Mode 'fg'
 }
 
+# A duration as the server takes it: a whole number from 0 to 2147483647.
+function ConvertTo-StrideOutcomeMs {
+    param($Value)
+    $v = [string]$Value
+    if ($v -cnotmatch '^[0-9]+\z') { return '0' }
+    $v = $v.TrimStart('0')
+    if (-not $v) { return '0' }
+    if ($v.Length -gt 10 -or [long]$v -gt 2147483647) { return '2147483647' }
+    return $v
+}
+
+# The failing command as an outcome sends it, the bash twin's jq cut: a line
+# over 200 code points keeps its first 200 back to the end of the last whole
+# word in them (a word being a run with no space, tab, CR or LF), so a token
+# straddling the cut is dropped whole rather than sent in part, where the
+# server's redaction could no longer recognise it. '' when no whole word is left.
+function Get-StrideOutcomeCommand {
+    param([string]$Command)
+    $p = Get-StrideCodePointPrefix -Text $Command -Max 200
+    if ($p.Length -lt $Command.Length) {
+        if ($Command.Substring($p.Length, 1) -cnotmatch '^[ \t\r\n]') { $p = $p -creplace '[^ \t\r\n]+\z', '' }
+        $p = $p -creplace '[ \t\r\n]+\z', ''
+    }
+    return $p
+}
+
+# One outcome event, keys in the bash twin's fixed order: step, state,
+# attempt, duration_ms, reason_code, failed_command.
+function New-StrideHookOutcomeEvent {
+    param([string]$Step, [string]$State, [string]$Attempt, $DurationMs = 0, [bool]$TimedOut = $false,
+        [string]$Command = '')
+    $ev = '{"step":"' + $Step + '","state":"' + $State + '","attempt":' + $Attempt
+    if ($State -cne 'started') { $ev += ',"duration_ms":' + (ConvertTo-StrideOutcomeMs -Value $DurationMs) }
+    if ($State -ceq 'failed') {
+        if ($TimedOut) { $ev += ',"reason_code":"timed_out"' }
+        $cut = ''
+        if ($Command) { $cut = Get-StrideOutcomeCommand -Command $Command }
+        if ($cut) { $ev += ',"failed_command":' + (ConvertTo-StrideJsonString $cut) }
+    }
+    return $ev + '}'
+}
+
+# The next attempt number for hook $Hook of the pair: the first n from 1 whose
+# .stride/.hook-attempt.<task>.<claim>.<hook>.<n> this call creates
+# (CreateNew, so racing runs get different numbers). '' when .stride/ is
+# unusable, and then nothing is posted.
+function New-StrideHookAttempt {
+    param([string]$TaskId, [string]$ClaimId, [string]$Hook)
+    $dir = Join-Path $ProjectDir '.stride'
+    try { New-Item -ItemType Directory -Force -Path $dir | Out-Null } catch { return '' }
+    for ($n = 1; $n -le 999; $n++) {
+        $f = Join-Path $dir ('.hook-attempt.' + $TaskId + '.' + $ClaimId + '.' + $Hook + '.' + $n)
+        try {
+            [IO.File]::Open($f, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+            return [string]$n
+        } catch {
+            if (-not (Test-Path -LiteralPath $f)) { return '' }
+        }
+    }
+    return ''
+}
+
+# Before section $Section's first command: decides whether this run reports,
+# takes the attempt number and posts started.
+function Start-StrideHookOutcome {
+    param([string]$Section)
+    $script:StrideOutcome = $null
+    if ($HookName -cne $Section) { return }
+    if ($null -eq $StrideRoute -or $StrideRoute.Endpoint -cne 'complete') { return }
+    $want = ''
+    $review = $false
+    if ($Phase -ceq 'pre' -and $Section -ceq 'after_doing') {
+        $want = [string]$StrideRoute.TaskId
+    } elseif ($Phase -ceq 'post' -and $Section -ceq 'before_review') {
+        $want = [string]$script:StrideReviewHeldTid
+        $review = $true
+    } else { return }
+    if ($want -cnotmatch '^[0-9]+\z') { return }
+    $c = Get-StrideStepPair -Want $want -Review:$review
+    if ($null -eq $c) { return }
+    $attempt = New-StrideHookAttempt -TaskId $c.TaskId -ClaimId $c.ClaimId -Hook $Section
+    if (-not $attempt) { return }
+    $script:StrideOutcome = @{ Step = $Section; TaskId = $c.TaskId; ClaimId = $c.ClaimId; Attempt = $attempt; Review = $review }
+    $ev = New-StrideHookOutcomeEvent -Step $Section -State 'started' -Attempt $attempt
+    Invoke-StrideStepPost -Want $c.TaskId -Step $Section -Events $ev -Mode 'fg' -WantClaim $c.ClaimId -Mark '-' -Review:$review
+}
+
+# After section $Section ended: finished, or with -Failed, failed with the
+# budget flag and the command. Only the run Start-StrideHookOutcome began
+# reports, once.
+function Complete-StrideHookOutcome {
+    param([string]$Section, $DurationMs, [switch]$Failed, [bool]$TimedOut = $false, [string]$Command = '')
+    $o = $script:StrideOutcome
+    if ($null -eq $o -or $o.Step -cne $Section) { return }
+    $script:StrideOutcome = $null
+    if ($Failed) {
+        $ev = New-StrideHookOutcomeEvent -Step $Section -State 'failed' -Attempt $o.Attempt -DurationMs $DurationMs `
+            -TimedOut $TimedOut -Command $Command
+    } else {
+        $ev = New-StrideHookOutcomeEvent -Step $Section -State 'finished' -Attempt $o.Attempt -DurationMs $DurationMs
+    }
+    Invoke-StrideStepPost -Want $o.TaskId -Step $Section -Events $ev -Mode 'fg' -WantClaim $o.ClaimId -Mark '-' -Review:$o.Review
+}
+
 # --- (W3274) Explorer, planner and reviewer step events ----------------------
-# (W3332) NOT RUN IN THIS PORT: Copilot has no subagent dispatch hook, so
-# hooks.json registers no agent-step entry and this script dispatches no
-# agent-step phase. The functions below are stride's, kept for a plain resync.
-# In stride, hooks.json runs `agent-step` before and `agent-step-post` after
-# every Agent tool call: the bash twin's stride_agent_step_main, gate for gate
-# and byte for byte. While a task is claimed, a dispatch of stride:task-explorer, of the
-# generic Plan subagent (the planner) or of stride:task-reviewer posts
-# {step, state: started} before and {state: finished, duration_ms} after. Any
-# other subagent type, or a dispatch with no claimed task, posts nothing.
+# The bash twin's stride_agent_step_main, gate for gate and byte for byte.
+# While a task is claimed, a subagent type of stride:task-explorer, the generic
+# Plan (the planner) or stride:task-reviewer posts {step, state: started} before
+# its work and {state: finished, duration_ms} after it. Any other type, or no
+# claimed task, posts nothing. stride runs this from the Agent tool's hooks;
+# (W3283) this port registers none and reaches it through the `step` phase
+# below, which the workflow skills run.
 #
 # This path reads stdin, which carries the Agent tool's prompt and description:
 # it takes only tool_input.subagent_type and the top-level tool_use_id, each
@@ -921,7 +1083,7 @@ function Read-StrideAgentStepInput {
 # -Mode pre or post. Every cheap gate runs before stdin is read; Invoke-
 # StrideStepPost then applies all of its own gates again. Never throws.
 function Invoke-StrideAgentStep {
-    param([string]$Mode)
+    param([string]$Mode, [string]$InputText = '')
     if (-not (Test-Path -LiteralPath $StrideMd -PathType Leaf)) { return }
     if (Test-StrideLiveReportingEnvOff) { return }
     if (-not (Test-Path -LiteralPath $EnvCache -PathType Leaf)) { return }
@@ -938,12 +1100,15 @@ function Invoke-StrideAgentStep {
         }
     }
     if (Test-StrideLiveReportingFileOff) { return }
-    if (-not [Console]::IsInputRedirected) { return }
-    $text = ''
-    try {
-        $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
-        $text = $reader.ReadToEnd()
-    } catch { return }
+    # (W3283) The `step` phase hands the input over, so stdin is not read then.
+    $text = $InputText
+    if (-not $text) {
+        if (-not [Console]::IsInputRedirected) { return }
+        try {
+            $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
+            $text = $reader.ReadToEnd()
+        } catch { return }
+    }
     if (-not $text) { return }
     $in = $null
     try { $in = Read-StrideAgentStepInput -Text $text } catch { return }
@@ -1048,9 +1213,24 @@ if ($Phase -eq 'heartbeat') {
     try { Invoke-StrideHeartbeat } catch { }
     exit 0
 }
-# (W3332) No agent-step phases: Copilot has no subagent dispatch hook, so the
-# explorer, planner and reviewer functions above, carried from stride for a
-# plain resync, are never run.
+# (W3283) `stride-hook.ps1 step <explorer|planner|reviewer> <started|finished>`,
+# the bash twin's copilot_step_report: the workflow skills run it, since this
+# port registers no subagent dispatch hook. Any other argument does nothing.
+if ($Phase -eq 'step') {
+    $srName = if ($args.Count -gt 1) { [string]$args[1] } else { '' }
+    $srState = if ($args.Count -gt 2) { [string]$args[2] } else { '' }
+    $srType = ''
+    if ($srName -ceq 'explorer') { $srType = 'stride:task-explorer' }
+    elseif ($srName -ceq 'planner') { $srType = 'Plan' }
+    elseif ($srName -ceq 'reviewer') { $srType = 'stride:task-reviewer' }
+    $srMode = ''
+    if ($srState -ceq 'started') { $srMode = 'pre' }
+    elseif ($srState -ceq 'finished') { $srMode = 'post' }
+    if ($srType -and $srMode) {
+        try { $null = Invoke-StrideAgentStep -Mode $srMode -InputText ('{"tool_input":{"subagent_type":"' + $srType + '"}}') } catch { }
+    }
+    exit 0
+}
 if ($Phase -eq 'session-signal-send') {
     $ssKey = if ($args.Count -gt 1) { [string]$args[1] } else { '' }
     $ssAct = if ($args.Count -gt 2) { [string]$args[2] } else { '' }
@@ -3441,6 +3621,11 @@ function Invoke-StrideSection {
     # that picks up any files the gate commands themselves changed.
     Invoke-FinalizeAfterDoing
 
+    # (W3283, a port of stride W3280) Before the first command: report the hook
+    # outcome as started, when this run reports at all. Foreground, bounded,
+    # before the section budget starts, and never on this function's output.
+    try { $null = Start-StrideHookOutcome -Section $Section } catch { }
+
     $secCompletedCmds = @()
     # Parallel to $secCompletedCmds: one object per successful command holding
     # its tail-truncated stdout/stderr, folded into the success JSON's
@@ -3570,6 +3755,13 @@ function Invoke-StrideSection {
                     $secRemainingCmds = $secCmdList[($secCmdIndex + 1)..($secCmdTotal - 1)]
                 }
 
+                # (W3283) The failed outcome goes out before this hook returns
+                # its failure: the command line only, never its output.
+                try {
+                    $null = Complete-StrideHookOutcome -Section $Section -DurationMs ([int]$secStopwatch.Elapsed.TotalMilliseconds) `
+                        -Failed -TimedOut ([bool]$secTimedOut) -Command $execTrimmed
+                } catch { }
+
                 $failureResult = [ordered]@{
                     hook              = $Section
                     status            = 'failed'
@@ -3603,6 +3795,8 @@ function Invoke-StrideSection {
 
     $secStopwatch.Stop()
     $secDurationMs = [int]$secStopwatch.Elapsed.TotalMilliseconds
+    # (W3283) Every command passed: the finished outcome.
+    try { $null = Complete-StrideHookOutcome -Section $Section -DurationMs $secDurationMs } catch { }
 
     $successResult = [ordered]@{
         hook               = $Section
@@ -3960,6 +4154,12 @@ function Write-LoopStateForCompletion {
         [Console]::Error.WriteLine('stride-hook: the completion response carried a non-boolean needs_review; no loop state recorded')
         return
     }
+    # (W3283, a port of stride W3280) A needs_review task waits in Review still
+    # held, so its before_review section reports outcomes.
+    if ([bool]$src.data.needs_review -and $src.data.PSObject.Properties.Name -contains 'id') {
+        $script:StrideReviewHeldTid = [string]$src.data.id
+    }
+
     $obj = [ordered]@{
         identifier   = $ident
         needs_review = [bool]$src.data.needs_review
@@ -4193,6 +4393,34 @@ if ($Phase -eq 'post' -and $HookName -eq 'before_doing' -and $script:TaskOwnerId
     try { Invoke-StrideStepClaim -TaskId $script:TaskOwnerId -ClaimId $script:TaskClaimId } catch { }
 }
 
+# (W3283) The bash twin's copilot_complete_route: Endpoint is `complete` for a
+# completion command, and TaskId the task it names (the cached id for the
+# documented $TASK_ID variable, a literal numeric segment as written, '' for
+# anything else). Both are '' for every other command. Never throws.
+function Get-CopilotCompleteRoute {
+    param([string]$Cmd)
+    $route = @{ Endpoint = ''; TaskId = '' }
+    if ($Cmd -like '*/api/tasks/*/mark_reviewed*') { return $route }
+    if ($Cmd -notlike '*/api/tasks/*/complete*') { return $route }
+    $route.Endpoint = 'complete'
+    if (-not (Test-Path -LiteralPath $EnvCache -PathType Leaf)) { return $route }
+    $tid = (Read-HeartbeatCache).TaskId
+    if ($tid -cnotmatch '^[0-9]+\z') { return $route }
+    $seg = $Cmd.Substring($Cmd.IndexOf('/api/tasks/') + 11)
+    $slash = $seg.IndexOf('/')
+    if ($slash -ge 0) { $seg = $seg.Substring(0, $slash) }
+    if (@('$TASK_ID', '${TASK_ID}', '"$TASK_ID"', '"${TASK_ID}"') -ccontains $seg) {
+        $route.TaskId = $tid
+    } elseif ($seg -cmatch '^[0-9]+\z') {
+        $route.TaskId = $seg
+    }
+    return $route
+}
+
+# (W3283) The hook outcomes of this run need the task its completion command
+# names; both fields stay empty for every other command.
+try { $StrideRoute = Get-CopilotCompleteRoute -Cmd $Command } catch { $StrideRoute = $null }
+
 # --- Execute the primary hook ---
 $primaryRc = Invoke-StrideSection -Section $HookName
 
@@ -4226,18 +4454,8 @@ if ($primaryRc -ne 0) {
 # symlink) at .stride/ or the file is never read.
 function Get-CopilotStepCompleteTarget {
     param([string]$Cmd)
-    if ($Cmd -like '*/api/tasks/*/mark_reviewed*') { return $null }
-    if ($Cmd -notlike '*/api/tasks/*/complete*') { return $null }
-    if (-not (Test-Path -LiteralPath $EnvCache -PathType Leaf)) { return $null }
-    $tid = (Read-HeartbeatCache).TaskId
-    if ($tid -cnotmatch '^[0-9]+\z') { return $null }
-    $seg = $Cmd.Substring($Cmd.IndexOf('/api/tasks/') + 11)
-    $slash = $seg.IndexOf('/')
-    if ($slash -ge 0) { $seg = $seg.Substring(0, $slash) }
-    if (@('$TASK_ID', '${TASK_ID}', '"$TASK_ID"', '"${TASK_ID}"') -ccontains $seg) {
-    } elseif ($seg -cmatch '^[0-9]+\z') {
-        $tid = $seg
-    } else { return $null }
+    $tid = (Get-CopilotCompleteRoute -Cmd $Cmd).TaskId
+    if (-not $tid) { return $null }
     $ident = [string]$env:TASK_IDENTIFIER
     if ($ident -cnotmatch '\A[A-Za-z0-9_-]{1,64}\z') { $ident = '' }
     $file = ''

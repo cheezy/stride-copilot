@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.54.0] - 2026-12-21
+
+### Added
+
+- **Hook outcomes** (W3283, a port of stride W3280). While a task is claimed, `## after_doing` on the completion, and `## before_review` after a completion that needs review, post `{step, state: started, attempt}` before the first command, then `finished` with `duration_ms`, or `failed` with `duration_ms`, `failed_command` and, when the section's budget ran out, `reason_code: timed_out`, before the failing hook returns. Command output is never sent. **The failing command line is sent**, cut to 200 characters at a word boundary and redacted by the server; a secret written into a `.stride.md` line can therefore leave the machine. The foreground posts of one hook run share one 2-second budget, a `before_review` 409 stops reporting with no stop message, and reporting never changes a hook's exit code or output. Both twins send the same bytes.
+- **Explorer, planner and reviewer step events** (W3283). This port registers no subagent dispatch hook, so `skills/stride-subagent-workflow/SKILL.md` now runs `hooks/stride-hook.sh step <explorer|planner|reviewer> <started|finished>` (or the `.ps1` twin) around each phase, which sends stride's events through stride's `agent-step` functions. Skipped steps still travel with the completion. These events arrive only when the agent follows the skill.
+
+### Changed
+
+- The Windows delegation in `hooks/stride-hook.sh` now forwards every argument to the PowerShell twin, so the `step` command's two words arrive.
+- bash Test Group 51d and PowerShell Test Group 34g no longer pin that the three subagent steps are never sent; bash Test Group 52 and PowerShell Test Group 35 cover the outcomes and the `step` command against stand-in servers.
+
 ## [2.53.0] - 2026-12-18
 
 ### Added

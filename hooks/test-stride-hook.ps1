@@ -6660,8 +6660,8 @@ Remove-Job $g33Job -Force -ErrorAction SilentlyContinue
 # (a port of stride W3273; mirrors stride's PowerShell Group 54)
 # ============================================================
 # Mirrors bash Group 51 against its own HttpListener stand-in. Copilot has no
-# subagent dispatch hook, so only claim finished and complete started (with
-# the skipped steps) are ever sent. The byte-for-byte comparison with the bash
+# subagent dispatch hook; this group covers claim finished and complete started
+# (with the skipped steps). Group 35 covers outcomes and the step command. The byte-for-byte comparison with the bash
 # twin is bash 51h; 34a pins the same expected bodies here.
 Write-Host ""
 Write-Host "=== Test Group 34: W3332 step events ==="
@@ -6849,7 +6849,7 @@ $g34D = New-G34Project 'f-409' -Claimed
 $g34R = Invoke-G34Complete $g34D
 Assert-Eq "34f: a 409 never fails the completion hook" '0' ([string]$g34R.ExitCode)
 
-# 34g: Copilot has no dispatch hook: no agent-step phase is registered or run.
+# 34g: no dispatch hook is registered: no agent-step phase (Group 35 covers `step`).
 $g34Hooks = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'hooks.json'))
 Assert-Eq "34g: hooks.json registers no agent-step phase" 'False' ([string]($g34Hooks -match '"[^"]*agent-step[^"]*"\s*\]|stride-hook\.(sh|ps1)\s+agent-step'))
 $g34Src = [IO.File]::ReadAllText($HookScript)
@@ -6859,6 +6859,135 @@ $g34D = New-G34Project 'g' -Claimed
 $g34In = '{"session_id":"s","tool_name":"task","tool_input":{"subagent_type":"stride:task-explorer","prompt":"x"}}'
 $null = Invoke-HookScript -InputJson $g34In -Phase 'agent-step' -ProjectDir $g34D
 Assert-Eq "34g: an agent-step phase, if one were run, sends nothing" '0' ([string](Get-G34Quiet))
+Reset-G34
+
+# ============================================================
+# Test Group 35: W3283 -- hook outcomes and the step command
+# (mirrors bash Group 52, against Group 34's stand-in server)
+# ============================================================
+# The byte-for-byte comparison with the bash twin and the stride reference is
+# bash 52j.
+Write-Host ""
+Write-Host "=== Test Group 35: W3283 hook outcomes and the step command ==="
+
+function New-G35Project {
+    param([string]$Name, [string]$AfterDoing, [string]$BeforeReview = '')
+    $d = New-G34Project "g35-$Name" -Claimed
+    [IO.File]::WriteAllText((Join-Path $d '.stride.md'), "## after_doing`n`n``````bash`n$AfterDoing`n```````n`n## before_review`n`n``````bash`n$BeforeReview`n```````n")
+    return $d
+}
+function Invoke-G35Post {
+    param([string]$Dir, [bool]$NeedsReview)
+    $resp = @{ data = @{ id = 4242; identifier = 'W9001'; needs_review = $NeedsReview }; hooks = @() } | ConvertTo-Json -Compress -Depth 5
+    $in = @{ session_id = 's'; tool_input = @{ command = $g34Cmd }; tool_response = @{ stdout = $resp } } | ConvertTo-Json -Compress -Depth 5
+    return (Invoke-HookScript -InputJson $in -Phase 'post' -ProjectDir $Dir)
+}
+# The events of one step, durations masked, one string joined by '|'.
+function Get-G35Events {
+    param([string]$Step)
+    $out = @()
+    foreach ($b in (Get-G34Bodies)) {
+        foreach ($m in [regex]::Matches($b, '\{"step":"' + $Step + '",[^{}]*\}')) {
+            $out += ($m.Value -replace '"duration_ms":[0-9]+', '"duration_ms":N')
+        }
+    }
+    return ($out -join '|')
+}
+
+# 35a: started then finished, and no output.
+Reset-G34
+$g35D = New-G35Project 'a' "printf 'OUT%s' SENTINEL"
+$g35R = Invoke-G34Complete $g35D
+Assert-Eq "35a: after_doing posts started then finished, attempt 1" '{"step":"after_doing","state":"started","attempt":1}|{"step":"after_doing","state":"finished","attempt":1,"duration_ms":N}' (Get-G35Events 'after_doing')
+Assert-Eq "35a: the hook passes" '0' ([string]$g35R.ExitCode)
+Assert-Eq "35a: no output is sent" 'False' ([string]((Get-G34Bodies) -join '').Contains('OUTSENTINEL'))
+
+# 35b: failed with failed_command; a retry is attempt 2.
+Reset-G34
+$g35D = New-G35Project 'b' "printf 'OUT%s' SENTINEL; exit 3"
+$g35R = Invoke-G34Complete $g35D
+Assert-Eq "35b: a failing command still blocks" '2' ([string]$g35R.ExitCode)
+Assert-Eq "35b: failed carries the command line" 'True' ([string](Get-G35Events 'after_doing').Contains("`"state`":`"failed`",`"attempt`":1,`"duration_ms`":N,`"failed_command`":`"printf 'OUT%s' SENTINEL; exit 3`""))
+Assert-Eq "35b: and never its output" 'False' ([string]((Get-G34Bodies) -join '').Contains('OUTSENTINEL'))
+$null = Invoke-G34Complete $g35D
+Assert-Eq "35b: a retried hook posts the next attempt" 'True' ([string](Get-G35Events 'after_doing').Contains('"state":"failed","attempt":2'))
+
+# 35c: the 200 cut.
+Reset-G34
+$g35D = New-G35Project 'c' ('false ' + ((10..60 | ForEach-Object { "word${_}_end" }) -join ' '))
+$null = Invoke-G34Complete $g35D
+$g35Fc = ''
+if ((Get-G35Events 'after_doing') -match '"failed_command":"([^"]*)"') { $g35Fc = $Matches[1] }
+Assert-Eq "35c: failed_command is at most 200 characters and ends on a whole word" 'True' ([string]($g35Fc.Length -gt 0 -and $g35Fc.Length -le 200 -and $g35Fc -match ' word[0-9]+_end$'))
+
+# 35d: a timed-out command.
+Reset-G34
+$g35D = New-G35Project 'd' 'sleep 5'
+$g35Old = $env:STRIDE_HOOK_TIMEOUT_SECS; $env:STRIDE_HOOK_TIMEOUT_SECS = '1'
+$null = Invoke-G34Complete $g35D
+$env:STRIDE_HOOK_TIMEOUT_SECS = $g35Old
+Assert-Eq "35d: a timed-out command posts failed with reason_code timed_out" 'True' ([string](Get-G35Events 'after_doing').Contains('"reason_code":"timed_out","failed_command":"sleep 5"'))
+
+# 35e: before_review only while the task is held for review.
+Reset-G34
+$g35D = New-G35Project 'e' 'true' 'true'
+$null = Invoke-G35Post $g35D $true
+Assert-Eq "35e: before_review reports on a needs_review completion" '{"step":"before_review","state":"started","attempt":1}|{"step":"before_review","state":"finished","attempt":1,"duration_ms":N}' (Get-G35Events 'before_review')
+Reset-G34
+$g35D = New-G35Project 'e2' 'true' 'true'
+$null = Invoke-G35Post $g35D $false
+Assert-Eq "35e: and not on a completion that is Done" '' (Get-G35Events 'before_review')
+
+# 35f: a hanging server.
+Reset-G34
+$g35D = New-G35Project 'f-base' 'true'
+Add-Content -LiteralPath (Join-Path $g35D '.stride.md') -Value 'live_reporting: off'
+$g35Sw = [Diagnostics.Stopwatch]::StartNew(); $null = Invoke-G34Complete $g35D; $g35Sw.Stop()
+$g35Base = $g35Sw.ElapsedMilliseconds
+Reset-G34 '202 5'
+$g35D = New-G35Project 'f' 'true'
+$g35Sw = [Diagnostics.Stopwatch]::StartNew(); $g35R = Invoke-G34Complete $g35D; $g35Sw.Stop()
+Assert-Eq "35f: a hanging server never slows a hook beyond 2 seconds ($($g35Sw.ElapsedMilliseconds) ms against $g35Base ms)" '0|True' "$($g35R.ExitCode)|$(($g35Sw.ElapsedMilliseconds - $g35Base) -lt 3500)"
+Start-Sleep -Seconds 4
+
+# 35g: opted out.
+Reset-G34
+$g35D = New-G35Project 'g' 'false' 'true'
+$g35Old = $env:STRIDE_LIVE_REPORTING; $env:STRIDE_LIVE_REPORTING = '0'
+$null = Invoke-G34Complete $g35D
+$null = Invoke-G35Post $g35D $true
+$null = Invoke-HookScript -InputJson '' -Phase 'step explorer started' -ProjectDir $g35D
+$env:STRIDE_LIVE_REPORTING = $g35Old
+Assert-Eq "35g: STRIDE_LIVE_REPORTING=0 sends nothing" '0' ([string](Get-G34Quiet))
+
+# 35h: a 409 gives the stop message once; before_review gives none.
+Reset-G34 '409 0'
+$g35D = New-G35Project 'h' 'true'
+$null = Invoke-G34Complete $g35D
+Assert-Eq "35h: the 409 stops after the first post" '1' ([string](Get-G34Count))
+$g35N1 = (Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g35D).Stdout
+$g35N2 = (Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g35D).Stdout
+Assert-Eq "35h: a 409 gives the stop message once" 'True|True' "$(([string]$g35N1).Contains('this task is no longer yours'))|$(-not ([string]$g35N2).Trim())"
+$g35D = New-G35Project 'h2' 'true' 'true'
+$null = Invoke-G35Post $g35D $true
+$g35N1 = (Invoke-HookScript -InputJson '' -Phase 'heartbeat-post' -ProjectDir $g35D).Stdout
+Assert-Eq "35h: a before_review 409 gives no stop message" '' (([string]$g35N1).Trim())
+
+# 35i: the step command.
+Reset-G34
+$g35D = New-G35Project 'i' 'true'
+foreach ($s in @('explorer', 'planner', 'reviewer')) {
+    $g35R = Invoke-HookScript -InputJson '' -Phase "step $s started" -ProjectDir $g35D
+    Start-Sleep -Milliseconds 1500
+    $null = Invoke-HookScript -InputJson '' -Phase "step $s finished" -ProjectDir $g35D
+    Start-Sleep -Milliseconds 1500
+    Assert-Eq "35i: step $s posts started then finished with a duration" "{`"step`":`"$s`",`"state`":`"started`"}|{`"step`":`"$s`",`"state`":`"finished`",`"duration_ms`":N}" (Get-G35Events $s)
+    Assert-Eq "35i: step $s exits 0 and prints nothing" '0|' "$($g35R.ExitCode)|$(([string]$g35R.Stdout).Trim())"
+}
+Reset-G34
+$null = Invoke-HookScript -InputJson '' -Phase 'step implementation started' -ProjectDir $g35D
+$null = Invoke-HookScript -InputJson '' -Phase 'step explorer done' -ProjectDir $g35D
+Assert-Eq "35i: any other argument sends nothing" '0' ([string](Get-G34Quiet))
 Reset-G34
 
 Stop-Job $g34Job -ErrorAction SilentlyContinue
