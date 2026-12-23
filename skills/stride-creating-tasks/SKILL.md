@@ -102,7 +102,7 @@ Use BEFORE calling `POST /api/tasks` to create any Stride task or defect.
 - [ ] `key_files` - Array of objects with file_path, note, position
 - [ ] `dependencies` - Array of task identifiers (e.g., `["W47", "W48"]`) or indices for new tasks
 - [ ] `verification_steps` - Array of objects (NOT strings!)
-- [ ] `testing_strategy` - Object with `unit_tests`, `integration_tests`, `manual_tests` as arrays
+- [ ] `testing_strategy` - Object with `unit_tests`, `integration_tests`, `manual_tests` as arrays, and `unit_tests` names a test for every `edge_cases` entry
 - [ ] `security_considerations` - Array of strings (security implications to address)
 - [ ] `acceptance_criteria` - Newline-separated string
 - [ ] `patterns_to_follow` - Newline-separated string with file references
@@ -222,6 +222,7 @@ The task object below is what goes inside that `task` key.
       "test/kanban_web/live/user_live/settings_test.exs — \"falls back to light on an unknown theme\"",
       "test/kanban_web/live/user_live/settings_test.exs — \"keeps the theme when the update fails\"",
       "test/kanban_web/live/user_live/settings_test.exs — \"renders light when no preference is set\"",
+      "test/kanban_web/live/user_live/settings_test.exs — \"keeps the last choice after rapid toggling\"",
       "test/kanban/accounts_test.exs — \"round-trips the theme preference\""
     ],
     "integration_tests": [
@@ -514,7 +515,7 @@ Use these exact values — any other value will be rejected.
 
 ✅ RIGHT (arrays of strings):
 "testing_strategy": {
-  "unit_tests": ["Test valid login", "Test invalid login"],
+  "unit_tests": ["Test valid login", "Test invalid login", "Test an empty password is rejected", "Test SQL in the email field is treated as text"],
   "integration_tests": ["Full auth flow"],
   "edge_cases": ["Empty password", "SQL injection"],
   "coverage_target": "100% for auth module"
@@ -523,6 +524,8 @@ Use these exact values — any other value will be rejected.
 
 **Valid keys:** `unit_tests`, `integration_tests`, `manual_tests`, `edge_cases`, `coverage_target`
 **All values** must be strings or arrays of strings.
+
+**An edge case always gets a unit test.** An edge case is a known boundary condition, so a unit test settles it; exploratory testing is there to discover the unknown. Here a unit test means any automated test that checks that one condition and runs with the project's own test command, a LiveView or controller test included. For each `edge_cases` entry, list the unit test that covers it in `unit_tests`; if only a running server shows the condition, that unit test starts a local one. Do not repeat an edge case under `manual_tests`: a session would only re-ask what the unit test already answers. When you cannot say what should happen, it is not an edge case yet, so write it as a `manual_tests` scenario instead. The shape of `testing_strategy` does not change.
 
 > **Authoring tip for `manual_tests` (advisory — does not change the required shape).** When the companion `stride-copilot-exploratory-testing` plugin is installed, each `manual_tests` entry is run as an **exploratory charter** during the workflow's Manual & Exploratory Testing step (it runs only when `manual_tests` is non-empty AND that plugin is available). So phrase each entry as a *chartable scenario* — a target plus the information or risk to discover — rather than a bare test fragment, so it drives a useful session. This is guidance only: it adds **no** new required field, does not make entries longer-required, and does not change the `testing_strategy` shape or the review_queue empty-pill gate — existing terse entries still validate, and the tip is inert when the plugin is not installed.
 >
@@ -533,7 +536,7 @@ Use these exact values — any other value will be rejected.
 
 **Default: a matrix with all seven categories, or none.** Once `testing_strategy` names even one unit or integration test, author a full `behaviour_test_matrix` alongside it: seven rows at minimum, one per fixed category, where each row points at a real test or carries an `na_reason` waiver. Expect to do this for most tasks; `agents/task-enricher.agent.md` follows the same default. When the change has nothing to say about a category, waive that row and keep the rest — dropping the whole field for that is wrong, and so is inventing a filler row to occupy the slot.
 
-**Manual-only strategy.** Suppose `testing_strategy` lists `manual_tests` and nothing else. If those checks drive behaviour the change introduces or modifies, still author the matrix, with `"manual"` as every row's `type` and one of the `manual_tests` strings copied into its `test_name`. If they only re-read docs, copy or config, skip the matrix and record why.
+**Manual-only strategy.** Suppose `testing_strategy` lists `manual_tests` and nothing else. If those checks drive behaviour the change introduces or modifies, still author the matrix, with `"manual"` as every row's `type` and one of the `manual_tests` strings copied into its `test_name`. One exception: a `Boundary` or `Null / empty` row describes an edge case, so point it at a unit test you add to `unit_tests`, with `"unit"` as its `type`, and waive it only when the change has no such condition. If they only re-read docs, copy or config, skip the matrix and record why.
 
 **An omission is explained in one sentence.** A task skips the matrix only when it has no testable behaviour at all — a change that touches nothing but docs, copy or config. Put a single sentence in that task's `description` naming the omission, such as `No behaviour_test_matrix: docs-only change, nothing to test.` A reader who finds no matrix and no sentence will assume someone forgot.
 

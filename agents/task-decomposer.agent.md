@@ -144,7 +144,7 @@ Every decomposed task MUST include all fields required by the stride-creating-ta
 | `key_files` | Yes | Files THIS task modifies (no overlap with sibling tasks) |
 | `dependencies` | Yes | Array indices [0, 1, 2] within the goal |
 | `verification_steps` | Yes | Array of objects with step_type, step_text, position |
-| `testing_strategy` | Yes | Object with unit_tests, integration_tests, etc. |
+| `testing_strategy` | Yes | Object with unit_tests, integration_tests, etc.; every `edge_cases` entry has its unit test in `unit_tests` (rule below) |
 | `security_considerations` | Yes | Array of strings (security implications to address, or an explicit "None — …" reason) |
 | `acceptance_criteria` | Yes | Newline-separated string |
 | `patterns_to_follow` | Yes | Newline-separated string |
@@ -154,9 +154,11 @@ Every decomposed task MUST include all fields required by the stride-creating-ta
 
 A decomposed task MAY also carry an optional free-form `technical_details` object (any keys — data shapes, gotchas, decisions, or reference links surfaced during scope analysis). It is never required and is **not** one of the five review_queue-scored fields, so leaving it as `{}` or omitting it is fine. Because it is free-form, never record secrets (tokens, passwords, credentials) in it.
 
+**An edge case always gets a unit test.** An edge case is a known boundary condition, so a unit test settles it; exploratory testing is there to discover the unknown. Here a unit test means any automated test that checks that one condition and runs with the project's own test command, a LiveView or controller test included. For each `edge_cases` entry, list the unit test that covers it in `unit_tests`; if only a running server shows the condition, that unit test starts a local one. Do not repeat an edge case under `manual_tests`: a session would only re-ask what the unit test already answers. When you cannot say what should happen, it is not an edge case yet, so write it as a `manual_tests` scenario instead. The shape of `testing_strategy` does not change.
+
 **Default: a matrix with all seven categories, or none.** Every child you emit follows the flat-task rule `agents/task-enricher.agent.md` already follows: once a child's `testing_strategy` names even one unit or integration test, author a full `behaviour_test_matrix` on that child — seven rows at minimum, one per fixed category, where each row points at a real test or carries an `na_reason` waiver. When the change has nothing to say about a category, waive that row and keep the rest — dropping the whole field for that is wrong, and so is inventing a filler row to occupy the slot. The row shape (`category`, `behaviour`, `test_name`, `type`, `status`, `na_reason`, `position`, and the seven exact category strings) belongs to `stride-creating-tasks`; if this paragraph and that skill ever disagree, the skill wins.
 
-**Manual-only strategy.** Suppose a child's `testing_strategy` lists `manual_tests` and nothing else. If those checks drive behaviour the change introduces or modifies, still author the matrix, with `"manual"` as every row's `type` and one of the `manual_tests` strings copied into its `test_name`. If they only re-read docs, copy or config, skip the matrix and record why.
+**Manual-only strategy.** Suppose a child's `testing_strategy` lists `manual_tests` and nothing else. If those checks drive behaviour the change introduces or modifies, still author the matrix, with `"manual"` as every row's `type` and one of the `manual_tests` strings copied into its `test_name`. One exception: a `Boundary` or `Null / empty` row describes an edge case, so point it at a unit test you add to `unit_tests`, with `"unit"` as its `type`, and waive it only when the change has no such condition. If they only re-read docs, copy or config, skip the matrix and record why.
 
 **An omission is explained in one sentence.** A child skips the matrix only when it has no testable behaviour at all — a change that touches nothing but docs, copy or config. Put a single sentence in that child's `description` naming the omission, such as `No behaviour_test_matrix: docs-only change, nothing to test.` A reader who finds no matrix and no sentence will assume someone forgot.
 
@@ -367,7 +369,7 @@ The children below leave out `behaviour_test_matrix` only to keep the example sh
             {"step_type": "command", "step_text": "mix credo --strict", "expected_result": "No issues", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test create_comment/2 with valid attrs", "Test create_comment/2 with invalid attrs", "Test list_comments_for_task/1", "Test delete_comment/1"],
+            "unit_tests": ["Test create_comment/2 with valid attrs", "Test create_comment/2 with invalid attrs", "Test list_comments_for_task/1", "Test delete_comment/1", "Test create_comment/2 rejects an empty body", "Test create_comment/2 on a task that does not exist", "Test create_comment/2 refuses an unauthorized user"],
             "integration_tests": ["Test comment association with task and user"],
             "edge_cases": ["Empty comment body", "Comment on non-existent task", "Comment by unauthorized user"],
             "coverage_target": "100% for comment context functions"
@@ -401,7 +403,7 @@ The children below leave out `behaviour_test_matrix` only to keep the example sh
             {"step_type": "manual", "step_text": "Open a task, post a comment, verify it appears immediately", "expected_result": "Comment appears with author and timestamp", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test comment form renders", "Test comment submission creates comment", "Test comment list displays existing comments"],
+            "unit_tests": ["Test comment form renders", "Test comment submission creates comment", "Test comment list displays existing comments", "Test a long comment renders in full inside the wrapping container", "Test a long comment list renders every comment inside the scroll container"],
             "integration_tests": ["Test full comment flow: open task, submit comment, see it appear"],
             "manual_tests": ["Verify comment UI in both light and dark mode"],
             "edge_cases": ["Long comment text wrapping", "Many comments scrolling"],
@@ -435,7 +437,7 @@ The children below leave out `behaviour_test_matrix` only to keep the example sh
             {"step_type": "command", "step_text": "mix credo --strict", "expected_result": "No issues", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test parse_mentions/1 extracts usernames", "Test resolve_mentions/1 maps to user records", "Test format_mentions/1 produces highlighted HTML"],
+            "unit_tests": ["Test parse_mentions/1 extracts usernames", "Test resolve_mentions/1 maps to user records", "Test format_mentions/1 produces highlighted HTML", "Test resolve_mentions/1 skips @nonexistent_user", "Test parse_mentions/1 finds every mention in one comment", "Test parse_mentions/1 ignores @ before special characters"],
             "integration_tests": ["Test mention in comment resolves to correct user"],
             "edge_cases": ["@nonexistent_user", "Multiple @mentions in one comment", "@ followed by special characters"],
             "coverage_target": "100% for mentions module"
@@ -469,7 +471,7 @@ The children below leave out `behaviour_test_matrix` only to keep the example sh
             {"step_type": "command", "step_text": "mix test test/kanban/tasks_test.exs", "expected_result": "Comment + notification integration tests pass", "position": 1}
           ],
           "testing_strategy": {
-            "unit_tests": ["Test deliver_mention_notification/3 generates correct email", "Test email contains comment text and task link"],
+            "unit_tests": ["Test deliver_mention_notification/3 generates correct email", "Test email contains comment text and task link", "Test a mentioned user without an email gets no notification", "Test mentioning yourself sends no notification"],
             "integration_tests": ["Test comment creation with mention triggers notification"],
             "edge_cases": ["User mentioned but has no email", "User mentions themselves"],
             "coverage_target": "100% for notification delivery"

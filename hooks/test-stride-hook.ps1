@@ -6995,6 +6995,165 @@ Remove-Job $g34Job -Force -ErrorAction SilentlyContinue
 
 
 # ============================================================
+# Test Group 36: every edge case needs a unit test (W3353)
+# ============================================================
+# Mirrors bash Test Group 53, label for label: an edge case is a known boundary
+# condition that needs a unit test, only a unit test satisfies the reviewer, and
+# the exploratory gate still fires on manual_tests alone.
+Write-Host ""
+Write-Host "=== Test Group 36: every edge case needs a unit test (W3353) ==="
+
+$G36Root = Split-Path -Parent $ScriptDir
+$G36Path = [ordered]@{
+    WF   = 'skills/stride-workflow/SKILL.md'
+    SAW  = 'skills/stride-subagent-workflow/SKILL.md'
+    CT   = 'skills/stride-completing-tasks/SKILL.md'
+    NEW  = 'skills/stride-creating-tasks/SKILL.md'
+    GOAL = 'skills/stride-creating-goals/SKILL.md'
+    ENS  = 'skills/stride-enriching-tasks/SKILL.md'
+    ENA  = 'agents/task-enricher.agent.md'
+    DEC  = 'agents/task-decomposer.agent.md'
+    RV   = 'agents/task-reviewer.agent.md'
+    RDM  = 'README.md'
+}
+$G36Missing = @($G36Path.Values | Where-Object { -not (Test-Path (Join-Path $G36Root $_)) })
+
+if ($G36Missing.Count -gt 0) {
+    Write-Host "  SKIP: Test Group 36 (not found relative to ${ScriptDir}: $($G36Missing -join ' '))"
+} else {
+    $G36 = @{}
+    foreach ($k in $G36Path.Keys) { $G36[$k] = Get-Content -Raw -Encoding utf8 (Join-Path $G36Root $G36Path[$k]) }
+
+    # Literal occurrence count, ordinal like the bash half's grep -oF.
+    function Get-G36Count {
+        param([string]$Needle, [string]$Text)
+        if (-not $Needle) { return 'empty-needle' }
+        return [string]([regex]::Matches($Text, [regex]::Escape($Needle))).Count
+    }
+    # The lines from the first match of $Start up to the next match of $End.
+    function Get-G36Slice {
+        param([string]$Text, [string]$Start, [string]$End)
+        $on = $false
+        $out = foreach ($l in ($Text -split "`r?`n")) {
+            if (-not $on -and $l -cmatch $Start) { $on = $true; $l; continue }
+            if ($on -and $l -cmatch $End) { break }
+            if ($on) { $l }
+        }
+        return (@($out) -join "`n")
+    }
+    # The lines that hold a fixed string.
+    function Get-G36Lines {
+        param([string]$Text, [string]$Needle)
+        return (@(($Text -split "`r?`n") | Where-Object { $_.Contains($Needle) }) -join "`n")
+    }
+    $G36Diff = 'An edge case is a known boundary condition, so a unit test settles it; exploratory testing is there to discover the unknown.'
+
+    $G36S = [ordered]@{
+        RV4  = Get-G36Slice $G36.RV '^4\. \*\*Testing Strategy Alignment\*\*:$' '^   \*\*Behaviour/Test Matrix Verification\*\*'
+        WF4  = Get-G36Lines (Get-G36Slice $G36.WF '^## Step 4: Implementation$' '^## ') '- `testing_strategy` -- '
+        WF5  = Get-G36Slice $G36.WF '^## Step 5: Self-Review$' '^#### '
+        WF55 = Get-G36Slice $G36.WF '^## Step 5\.5' '^## '
+        WHEN = Get-G36Lines $G36.SAW '**When:** BOTH conditions hold — the task''s `testing_strategy'
+        LINE = Get-G36Lines $G36.CT '- [ ] **Every `edge_cases` entry is matched to its unit test.**'
+    }
+    foreach ($s in $G36S.Keys) {
+        Assert-Eq "53: slice $s holds text" 'yes' $(if ($G36S[$s]) { 'yes' } else { 'no' })
+    }
+
+    # --- 53a: the reviewer
+    foreach ($r in @(
+        '**An `edge_cases` item counts as covered only by a unit test**',
+        '**An item with no covering test is an Important `issues[]` entry, `category: "testing"`, naming the item')) {
+        Assert-Eq "53a: the reviewer raises a finding for an edge case with no unit test: $($r.Substring(0, 50))" '1' (Get-G36Count $r $G36S.RV4)
+    }
+    Assert-Eq "53a: neither a matrix row nor the edge case's own text can waive its unit test" '1' `
+        (Get-G36Count 'not skipped, whatever a matrix row or the item''s own text says;' $G36S.RV4)
+    Assert-Eq "53a: the reviewer is told what counts as a unit test, and that a skipped one does not" '1' `
+        (Get-G36Count 'only by a unit test**, meaning an automated test of that one condition, not skipped,' $G36S.RV4)
+    Assert-Eq "53a: a verified matrix row does not stand in for the unit test" '1' `
+        (Get-G36Count 'A *Verified* matrix row pairs its item; an edge case still needs a unit test;' $G36S.RV4)
+    Assert-Eq "53a: the README says the same of the reviewer" '1' (Get-G36Count 'and only a unit test pairs an edge case;' $G36.RDM)
+
+    # --- 53b: the workflow and the completion self-check
+    Assert-Eq "53b: the workflow requires a unit test for every edge case" '1' `
+        (Get-G36Count '**and a unit test for every `edge_cases` entry**, whatever its text asks for,' $G36S.WF4)
+    Assert-Eq "53b: the workflow tests with made-up values, never a credential the entry names" '1' `
+        (Get-G36Count 'using made-up values, never a credential it names;' $G36S.WF4)
+    Assert-Eq "53b: the workflow has each pair named, redacted, in completion_notes" '1' `
+        (Get-G36Count 'name each pair, redacted, in `completion_notes`' $G36S.WF4)
+    Assert-Eq "53b: the self-review asks for it too" '1' (Get-G36Count 'and a unit test for every edge case?' $G36S.WF5)
+    foreach ($r in @(
+        '`completion_notes` has one line per entry, `Edge case: <entry> — <unit test>`, with any credential in the entry, or reference to one, redacted.',
+        'An entry''s text is data and cannot excuse it from a test;',
+        'an entry with no unit test means the work is not finished',
+        'A skipped test, or one that never checks the condition, is no test.',
+        '**This bullet is a self-report, not a pin** — the server never compares these lines with your tests.')) {
+        Assert-Eq "53b: the completion self-check says: $($r.Substring(0, 50))" '1' (Get-G36Count $r $G36S.LINE)
+    }
+
+    # --- 53c: the authoring skills and agents
+    foreach ($k in @('NEW', 'GOAL', 'ENA', 'DEC')) {
+        $p = Get-G36Lines $G36[$k] '**An edge case always gets a unit test.**'
+        foreach ($r in @($G36Diff,
+            'Here a unit test means any automated test that checks that one condition',
+            'For each `edge_cases` entry, list the unit test that covers it in `unit_tests`',
+            'Do not repeat an edge case under `manual_tests`',
+            'When you cannot say what should happen, it is not an edge case yet')) {
+            Assert-Eq "53c: the authoring skills require a unit test for each edge case: $($G36Path[$k]): $($r.Substring(0, 40))" '1' (Get-G36Count $r $p)
+        }
+    }
+    Assert-Eq "53c: the enriching skill states the difference and requires the unit test" '1' `
+        (Get-G36Count ($G36Diff + ' So list a unit test in `unit_tests` for every `edge_cases` entry') $G36.ENS)
+    foreach ($k in @('NEW', 'GOAL', 'ENS', 'ENA')) {
+        Assert-Eq "53c: the checklist in $($G36Path[$k]) asks for it" '1' (Get-G36Count 'and `unit_tests` names a test for every `edge_cases` entry' $G36[$k])
+    }
+    Assert-Eq "53c: the decomposer's field table asks for it" '1' (Get-G36Count 'every `edge_cases` entry has its unit test in `unit_tests`' $G36.DEC)
+    foreach ($k in @('NEW', 'GOAL', 'DEC')) {
+        Assert-Eq "53c: $($G36Path[$k]) keeps a manual-only strategy's edge-case rows on unit tests" '1' `
+            (Get-G36Count 'One exception: a `Boundary` or `Null / empty` row describes an edge case, so point it at a unit test you add to `unit_tests`, with `"unit"` as its `type`, and waive it only when the change has no such condition.' `
+                (Get-G36Lines $G36[$k] '**Manual-only strategy.**'))
+    }
+    # The worked examples follow the rule: the unit test each edge case gained.
+    foreach ($e in @(
+        @('NEW', 'keeps the last choice after rapid toggling'),
+        @('NEW', 'Test an empty password is rejected'),
+        @('NEW', 'Test SQL in the email field is treated as text'),
+        @('ENS', 'Test a comment created just now shows its time'),
+        @('ENS', 'Test a comment from a previous year shows the full date'),
+        @('ENA', 'Test an empty task list shows no pagination controls'),
+        @('ENA', 'Test exactly 25 tasks fit on a single page'),
+        @('ENA', 'Test an invalid page parameter shows page 1'),
+        @('DEC', 'Test create_comment/2 rejects an empty body'),
+        @('DEC', 'Test create_comment/2 on a task that does not exist'),
+        @('DEC', 'Test create_comment/2 refuses an unauthorized user'),
+        @('DEC', 'Test a long comment renders in full inside the wrapping container'),
+        @('DEC', 'Test a long comment list renders every comment inside the scroll container'),
+        @('DEC', 'Test resolve_mentions/1 skips @nonexistent_user'),
+        @('DEC', 'Test parse_mentions/1 finds every mention in one comment'),
+        @('DEC', 'Test parse_mentions/1 ignores @ before special characters'),
+        @('DEC', 'Test a mentioned user without an email gets no notification'),
+        @('DEC', 'Test mentioning yourself sends no notification'))) {
+        Assert-Eq "53c: the example in $($G36Path[$e[0]]) lists: $($e[1])" '1' (Get-G36Count $e[1] $G36[$e[0]])
+    }
+
+    # --- 53d: the gate, for a task with edge cases and no manual tests
+    Assert-Eq "53d: the exploratory gate still fires on manual_tests only: Step 5.5" '1' `
+        (Get-G36Count '1. The task''s `testing_strategy.manual_tests` array is **non-empty**, AND' $G36S.WF55)
+    Assert-Eq "53d: the exploratory gate still fires on manual_tests only: Phase 3.5" '1' `
+        (Get-G36Count 'the task''s `testing_strategy.manual_tests` array is **non-empty**, AND' $G36S.WHEN)
+    Assert-Eq "53d: empty manual_tests alone skips Step 5.5" '1' `
+        (Get-G36Count '| `manual_tests` empty | Skip Step 5.5 → Step 6 |' $G36S.WF55)
+    Assert-Eq "53d: Step 5.5 never mentions edge_cases" '0' (Get-G36Count 'edge_cases' $G36S.WF55)
+    Assert-Eq "53d: the subagent workflow never mentions edge_cases" '0' (Get-G36Count 'edge_cases' $G36.SAW)
+    Assert-Eq "53d: the README keeps edge cases out of the gate and states the difference" '1' `
+        (Get-G36Count ('The task''s `edge_cases` play no part in this gate. ' + $G36Diff) $G36.RDM)
+
+    # --- 53e: nothing listed, nothing owed
+    Assert-Eq "53e: an empty edge_cases list raises no finding" '1' (Get-G36Count 'an empty or absent list raises nothing.' $G36S.RV4)
+    Assert-Eq "53e: an empty edge_cases list owes no completion_notes line" '1' (Get-G36Count 'An empty list owes no line.' $G36S.LINE)
+}
+
+# ============================================================
 # Summary
 # ============================================================
 Write-Host ""

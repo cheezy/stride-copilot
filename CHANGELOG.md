@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Every edge case needs a unit test** (W3353, a port of the rule in stride W3346). An edge case is a known boundary condition, so a unit test settles it; exploratory testing is there to discover the unknown. Step 4 of `stride-workflow` now asks for a unit test for every `edge_cases` entry, and the self-check in `stride-completing-tasks` for one `Edge case: <entry> — <unit test>` line per entry in `completion_notes`. An entry's own text cannot excuse it from its test, and a test uses made-up values, never a credential an entry names.
+- **The task reviewer accepts only a unit test for an edge case** (W3353). `agents/task-reviewer.agent.md` already raised an Important `testing` issue for an `edge_cases` item with no test, but any kind of test, or a verified matrix row, was enough to cover one. A skipped test covers nothing. An empty or absent list raises nothing. The block's keys and `schema_version` are unchanged.
+- **Tasks are written with those unit tests listed** (W3353). `stride-creating-tasks`, `stride-creating-goals`, `stride-enriching-tasks`, `agents/task-enricher.agent.md` and `agents/task-decomposer.agent.md` ask for an entry in `unit_tests` for every edge case, their checklists and examples show it, and a manual-only strategy's `Boundary` and `Null / empty` rows name a unit test unless the change has no such condition. A unit test here is any automated test that checks that one condition, a LiveView or controller test included.
+- The exploratory testing gate is unchanged: it already fired on `manual_tests` only. bash Test Group 53 and PowerShell Test Group 36 pin that and the rules above.
+
 ## [2.54.0] - 2026-12-21
 
 ### Added

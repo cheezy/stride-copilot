@@ -254,12 +254,14 @@ When depending on EXISTING tasks already in the system:
 **The five review_queue-scored fields are the minimum bar for every nested task:**
 
 - `acceptance_criteria` — newline-separated string; the implementing agent's definition of done. **Blank → empty pill on the review_queue.**
-- `testing_strategy` — object with `unit_tests`, `integration_tests`, `manual_tests` arrays. **Empty arrays → empty pill on the review_queue.**
+- `testing_strategy` — object with `unit_tests`, `integration_tests`, `manual_tests` arrays, and `unit_tests` names a test for every `edge_cases` entry. **Empty arrays → empty pill on the review_queue.**
 - `security_considerations` — array of strings naming the security implications to address (or an explicit "None — …" reason). **Empty array → empty pill on the review_queue.**
 - `pitfalls` — array of "don't do X" strings. **Empty array → empty pill on the review_queue.**
 - `patterns_to_follow` — newline-separated string with file references. **Blank → empty pill on the review_queue.**
 
 These five fields must be filled in on every nested task in the batch — the goal-level `description` does not satisfy any of them.
+
+**An edge case always gets a unit test.** An edge case is a known boundary condition, so a unit test settles it; exploratory testing is there to discover the unknown. Here a unit test means any automated test that checks that one condition and runs with the project's own test command, a LiveView or controller test included. For each `edge_cases` entry, list the unit test that covers it in `unit_tests`; if only a running server shows the condition, that unit test starts a local one. Do not repeat an edge case under `manual_tests`: a session would only re-ask what the unit test already answers. When you cannot say what should happen, it is not an edge case yet, so write it as a `manual_tests` scenario instead. The shape of `testing_strategy` does not change.
 
 > **Authoring tip for `manual_tests` (advisory — does not change the required shape).** When the companion `stride-copilot-exploratory-testing` plugin is installed, each `manual_tests` entry is run as an **exploratory charter** during the workflow's Manual & Exploratory Testing step (it runs only when `manual_tests` is non-empty AND that plugin is available). So phrase each entry as a *chartable scenario* — a target plus the information or risk to discover — rather than a bare test fragment, so it drives a useful session. This is guidance only: it adds **no** new required field, does not make entries longer-required, and does not change the `testing_strategy` shape or the review_queue empty-pill gate — existing terse entries still validate, and the tip is inert when the plugin is not installed.
 >
@@ -270,7 +272,7 @@ A nested task MAY also carry an optional free-form `technical_details` object (a
 
 Nested tasks take the flat-task `behaviour_test_matrix` default unchanged (`stride-creating-tasks` holds the full contract). **Default: a matrix with all seven categories, or none.** Once a nested task's `testing_strategy` names even one unit or integration test, author a full `behaviour_test_matrix` on that nested task: seven rows at minimum, one per fixed category, where each row points at a real test or carries an `na_reason` waiver. The goal's `description` is never a stand-in for a nested task's matrix. When the change has nothing to say about a category, waive that row and keep the rest — dropping the whole field for that is wrong, and so is inventing a filler row to occupy the slot.
 
-**Manual-only strategy.** Suppose a nested task's `testing_strategy` lists `manual_tests` and nothing else. If those checks drive behaviour the change introduces or modifies, still author the matrix, with `"manual"` as every row's `type` and one of the `manual_tests` strings copied into its `test_name`. If they only re-read docs, copy or config, skip the matrix and record why.
+**Manual-only strategy.** Suppose a nested task's `testing_strategy` lists `manual_tests` and nothing else. If those checks drive behaviour the change introduces or modifies, still author the matrix, with `"manual"` as every row's `type` and one of the `manual_tests` strings copied into its `test_name`. One exception: a `Boundary` or `Null / empty` row describes an edge case, so point it at a unit test you add to `unit_tests`, with `"unit"` as its `type`, and waive it only when the change has no such condition. If they only re-read docs, copy or config, skip the matrix and record why.
 
 **An omission is explained in one sentence.** A nested task skips the matrix only when it has no testable behaviour at all — a change that touches nothing but docs, copy or config. Put a single sentence in that nested task's `description` naming the omission, such as `No behaviour_test_matrix: docs-only change, nothing to test.` A reader who finds no matrix and no sentence will assume someone forgot.
 

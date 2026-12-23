@@ -126,8 +126,10 @@ No similar feature exists?
    - `unit_tests`: One per public function being added/modified
    - `integration_tests`: End-to-end scenarios for the feature
    - `manual_tests`: Visual/UX verification if UI is involved
-   - `edge_cases`: Null inputs, empty lists, concurrent access, permission boundaries
+   - `edge_cases`: Null inputs, empty lists, concurrent access, permission boundaries; each one also gets its own entry in `unit_tests`, by the rule below
    - `coverage_target`: e.g., "100% for new/modified functions"
+
+   **An edge case always gets a unit test.** An edge case is a known boundary condition, so a unit test settles it; exploratory testing is there to discover the unknown. Here a unit test means any automated test that checks that one condition and runs with the project's own test command, a LiveView or controller test included. For each `edge_cases` entry, list the unit test that covers it in `unit_tests`; if only a running server shows the condition, that unit test starts a local one. Do not repeat an edge case under `manual_tests`: a session would only re-ask what the unit test already answers. When you cannot say what should happen, it is not an edge case yet, so write it as a `manual_tests` scenario instead. The shape of `testing_strategy` does not change.
 
 4. **Project those test cases onto a `behaviour_test_matrix`.** The `unit_tests` / `integration_tests` / `manual_tests` / `edge_cases` you just generated are already the raw material — the matrix restates them one behaviour at a time, each paired with the test that covers it, across **seven fixed categories**. Emit one row per category, in this canonical order:
 
@@ -262,7 +264,7 @@ Combine all discovered fields into the final task specification. **Return the as
 - [ ] `key_files` is an array of objects with `file_path`, `note`, `position`
 - [ ] `dependencies` is an array (empty `[]` if none)
 - [ ] `verification_steps` is an array of objects with `step_type`, `step_text`, `position`
-- [ ] `testing_strategy` has `unit_tests`, `integration_tests`, `manual_tests` as arrays of strings
+- [ ] `testing_strategy` has `unit_tests`, `integration_tests`, `manual_tests` as arrays of strings, and `unit_tests` names a test for every `edge_cases` entry
 - [ ] `security_considerations` is an array of strings naming the security implications to address (or an explicit "None — …" reason)
 - [ ] `acceptance_criteria` is a newline-separated string (NOT an array)
 - [ ] `patterns_to_follow` is a newline-separated string (NOT an array)
@@ -491,14 +493,17 @@ Your response is a single JSON object matching the Stride API task schema. Examp
     "unit_tests": [
       "Test paginated query returns correct page size",
       "Test page parameter defaults to 1",
-      "Test out-of-range page returns empty list"
+      "Test out-of-range page returns empty list",
+      "Test an empty task list shows no pagination controls",
+      "Test exactly 25 tasks fit on a single page",
+      "Test an invalid page parameter shows page 1"
     ],
     "integration_tests": [
       "Test full pagination flow: load page, click next, verify new results"
     ],
     "manual_tests": [
       "Visual verification of pagination controls",
-      "Test with 0, 1, 25, and 100+ tasks"
+      "Explore the paginated list while tasks are being added and moved to discover tasks that repeat or go missing between pages"
     ],
     "edge_cases": [
       "Empty task list (0 tasks)",
@@ -539,16 +544,16 @@ Your response is a single JSON object matching the Stride API task schema. Examp
     {
       "category": "Error / exception",
       "behaviour": "A negative or non-integer page param is rejected and falls back to page 1 without raising",
-      "test_name": "test/kanban_web/live/task_live/index_test.exs — \"falls back to page 1 on a malformed page param\"",
-      "type": "integration",
+      "test_name": "test/kanban_web/live/task_live/index_test.exs — \"an invalid page parameter shows page 1\"",
+      "type": "unit",
       "status": "planned",
       "position": 2
     },
     {
       "category": "Null / empty",
       "behaviour": "A board with no tasks renders the empty state rather than pagination controls",
-      "test_name": "test/kanban_web/live/task_live/index_test.exs — \"renders the empty state with no tasks\"",
-      "type": "integration",
+      "test_name": "test/kanban_web/live/task_live/index_test.exs — \"an empty task list shows no pagination controls\"",
+      "type": "unit",
       "status": "planned",
       "position": 3
     },
