@@ -11541,7 +11541,15 @@ else
   assert_eq "50a: no task heartbeat stamp is written" "no" "$(g49_has "$G50_D/.stride/.heartbeat-last")"
   g49_run "$G50_D"; g49_run "$G50_D" heartbeat-post
   assert_eq "50a: nothing more within 60 seconds" "1" "$(g49_quiet)"
-  g50_sstamp "$G50_D" -60; g49_run "$G50_D"
+  # The same one-second window as 49b. A try the clock ticked in may have
+  # posted, so each try starts again from the one POST logged so far.
+  for _g50_try in 1 2 3 4 5; do
+    _g50_first=$(head -n 1 "$G49_LOG"); printf '%s\n' "$_g50_first" > "$G49_LOG"
+    _g50_t0=$(date +%s); printf '%s\n' "$(( _g50_t0 - 60 ))" > "$G50_D/.stride/.session-signal-last"
+    g49_run "$G50_D"
+    [ "$(date +%s)" = "$_g50_t0" ] && break
+    sleep 1
+  done
   assert_eq "50a: exactly 60 seconds is not over 60" "1" "$(g49_quiet)"
   g50_sstamp "$G50_D" -61; g49_run "$G50_D"
   assert_eq "50a: over 60 seconds sends again" "2" "$(g49_wait 2)"
