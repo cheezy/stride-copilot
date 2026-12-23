@@ -12735,6 +12735,103 @@ else
 fi
 
 # ============================================================
+# Test Group 54: a task joins an existing goal through parent_goal (W3315)
+# ============================================================
+# A port of stride W3313. stride-creating-tasks holds the parent_goal contract;
+# the other skills point to it and keep the limits it does not lift (no
+# reparenting, no DELETE). 54a counts the contract's rules inside their own
+# section, and 54c counts inside the workflow's limitations line and
+# decomposition branch, so text that moved elsewhere goes red. The last three
+# assertions of 54a (field table, dependency rule, checklist) and all of 54b
+# count over the whole file, so they do not say where the text sits. Contract
+# text only: whether the server or an agent follows it is not covered. There is
+# no PowerShell half.
+echo ""
+echo "=== Test Group 54: parent_goal on task creation (W3315) ==="
+
+G54_ROOT="$SCRIPT_DIR/.."
+G54_CTF="$G54_ROOT/skills/stride-creating-tasks/SKILL.md"
+G54_GOF="$G54_ROOT/skills/stride-creating-goals/SKILL.md"
+G54_WFF="$G54_ROOT/skills/stride-workflow/SKILL.md"
+G54_SWF="$G54_ROOT/skills/stride-subagent-workflow/SKILL.md"
+G54_ENF="$G54_ROOT/skills/stride-enriching-tasks/SKILL.md"
+G54_DEF="$G54_ROOT/agents/task-decomposer.agent.md"
+
+G54_MISSING=""
+for G54_F in "$G54_CTF" "$G54_GOF" "$G54_WFF" "$G54_SWF" "$G54_ENF" "$G54_DEF" "$G54_ROOT/README.md"; do
+  [ -f "$G54_F" ] || G54_MISSING="$G54_MISSING ${G54_F#"$G54_ROOT/"}"
+done
+if [ -n "$G54_MISSING" ]; then
+  echo "  SKIP: Test Group 54 (not found relative to $SCRIPT_DIR:$G54_MISSING)"
+else
+  # Occurrences of a fixed string in a text, not matching lines.
+  g54_one() { # <label> <needle> <text>
+    assert_eq "$1" "1" "$({ grep -oF -- "$2" <<<"$3" || true; } | wc -l | tr -d ' ')"
+  }
+  G54_CT="$(cat "$G54_CTF")"
+  G54_GO="$(cat "$G54_GOF")"
+  G54_SW="$(cat "$G54_SWF")"
+  G54_EN="$(cat "$G54_ENF")"
+  G54_SEC="$(awk '/^## Adding a Task to an Existing Goal: `parent_goal`$/{f=1; print; next} /^## /{f=0} f' "$G54_CTF")"
+  G54_LIM="$(grep -F '**Tasks cannot be reparented, and there is no DELETE endpoint.**' "$G54_WFF")"
+  G54_DECO="$(awk '/^### Goal \/ Large Undecomposed Task$/{f=1; next} /^### /{f=0} f' "$G54_WFF")"
+
+  # --- 54a: stride-creating-tasks holds the contract ---
+  g54_one "54a: it sends the identifier, resolved on the token's board, and never parent_id" \
+    '**Send the identifier, never a database id, and never send `parent_id`.** The server resolves the identifier to a goal on the board your token belongs to.' "$G54_SEC"
+  g54_one "54a: only an open goal on the same board" '**The goal must be open and on the same board:** not archived, not Done, and not waiting for its `after_goal` result.' "$G54_SEC"
+  g54_one "54a: work and defect only, never on a goal create" '**`work` and `defect` tasks only.** Never send it when creating a goal' "$G54_SEC"
+  g54_one "54a: ignored by batch and on a nested task" '`POST /api/tasks/batch` ignores it everywhere.' "$G54_SEC"
+  g54_one "54a: it moves no existing task" '**Creation only.** It cannot move an existing task: `PATCH /api/tasks/:id` answers `422`' "$G54_SEC"
+  g54_one "54a: the assignee is not inherited" "**The goal's assignee is not inherited.**" "$G54_SEC"
+  g54_one "54a: a refused value creates nothing" 'returns `422` under `errors.parent_goal`, and nothing is created.' "$G54_SEC"
+  g54_one "54a: the field is not dropped to make the request pass" 'Do not drop the field to make the request pass' "$G54_SEC"
+  g54_one "54a: an older server's silent null is checked for" '**Check `parent_id` in the `201` response.**' "$G54_SEC"
+  g54_one "54a: dependent new tasks use the returned identifiers" 'send them in dependency order and use the identifier each response returns.' "$G54_SEC"
+  g54_one "54a: the example uses this port's agent name" '"agent_name": "GitHub Copilot",' "$G54_SEC"
+  assert_eq "54a: the 422 table has its seven cases" "7" "$({ grep -E '^\| (Is|Matches|Names|Comes) ' <<<"$G54_SEC" || true; } | wc -l | tr -d ' ')"
+  g54_one "54a: the field table lists it" '| `parent_goal` | string | Identifier of an open goal on this board' "$G54_CT"
+  g54_one "54a: the dependency rule limits indices to one goal create" \
+    '**Rule: Use indices only between tasks nested in the same goal create, identifiers everywhere else**' "$G54_CT"
+  g54_one "54a: so does the field checklist" 'or indices for tasks nested in the same goal create' "$G54_CT"
+
+  # --- 54b: the other creation skills point to it ---
+  g54_one "54b: creating-goals points to parent_goal for later work" \
+    '`POST /api/tasks` per task with `parent_goal` set to the goal'"'"'s identifier, not a new goal' "$G54_GO"
+  g54_one "54b: and says the batch endpoint ignores it" 'it ignores `parent_goal`' "$G54_GO"
+  g54_one "54b: its workflow asks first whether the goal exists" 'Does the goal already exist? Then stop here' "$G54_GO"
+  g54_one "54b: and so does its decision card" '├─ Goal already exists? → POST /api/tasks per task with parent_goal, NOT a new goal' "$G54_GO"
+  g54_one "54b: an enriched task can join an existing goal" \
+    'add `parent_goal` with the goal'"'"'s identifier to the enriched fields before you send them' "$G54_EN"
+  g54_one "54b: decomposing an existing goal uses it, with identifiers for indices" \
+    'send one `POST /api/tasks` per child with `parent_goal` set to the goal'"'"'s identifier, in dependency order, replacing each array index in `dependencies` with the identifier the earlier response returned' "$G54_SW"
+  g54_one "54b: the decomposer suggests separate goals, not sub-goals" \
+    'create separate goals; a goal cannot contain another goal' "$(cat "$G54_DEF")"
+  g54_one "54b: the decomposer keeps an existing goal's tasks in it, whatever their number" \
+    'tasks that belong to a goal that already exists all stay in it' "$(cat "$G54_DEF")"
+  g54_one "54b: the children of a task that already has a goal join that goal" \
+    'A claimed task with a `parent_id` already has a goal, and its children join that goal' "$G54_SW"
+
+  # --- 54c: the workflow's limitations line agrees with creating-tasks ---
+  g54_one "54c: a new task can join an open goal, never by parent_id" \
+    'A new task can join an open goal at creation: send `parent_goal` (`stride-creating-tasks`), never `parent_id`.' "$G54_LIM"
+  g54_one "54c: moving or removing an existing task is still a human's job" \
+    'To move an existing task between goals or remove it, ask a human to use the board UI.' "$G54_LIM"
+  g54_one "54c: creating-tasks says the same about moving one" 'To move an existing task to another goal, ask a human to do it in the board UI' "$G54_SEC"
+  g54_one "54c: the decomposition branch fills an existing goal" \
+    'Existing goal (or the task'"'"'s own): one `parent_goal` create per child (`stride-creating-tasks`), never a goal object, which makes a second goal' "$G54_DECO"
+
+  # --- 54d: nothing states the old limit, and no example sends parent_id ---
+  for G54_P in '`parent_id` is creation-only' 'cannot be added to an existing goal' 'cannot add a task to an existing goal' \
+      'cannot attach a task to an existing goal' 'create sub-goals' 'Use indices for NEW tasks'; do
+    assert_eq "54d: the old limit is gone: $G54_P" "" \
+      "$(grep -rliF --include='*.md' -- "$G54_P" "$G54_ROOT/skills" "$G54_ROOT/agents" "$G54_ROOT/docs" "$G54_ROOT/README.md")"
+  done
+  assert_eq "54d: no skill or agent shows a parent_id key in a request" "" \
+    "$(grep -rlE --include='*.md' '"parent_id"[[:space:]]*:' "$G54_ROOT/skills" "$G54_ROOT/agents")"
+fi
+
+# ============================================================
 # Summary
 # ============================================================
 echo ""
