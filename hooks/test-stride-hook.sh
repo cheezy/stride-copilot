@@ -12830,6 +12830,14 @@ else
   g54_one "54b: its decision card agrees" 'Within one goal create → Use indices [0, 1, 2]' "$G54_GO"
   g54_one "54b: Phase 0 does not skip a small or medium goal" \
     'Task complexity is `small` or `medium` without a 25+ hour estimate, unless the type is `goal`' "$G54_SW"
+  g54_one "54b: the decomposer names a task outside its output by identifier" \
+    'Array indices [0, 1, 2] for tasks in this output, existing identifiers for any other task' "$(cat "$G54_DEF")"
+  g54_one "54b: including one already in the existing goal" \
+    'outside this output**, including one already in the existing goal, using its identifier' "$(cat "$G54_DEF")"
+  g54_one "54b: creating-goals opens with the same index rule" \
+    'Dependencies between tasks nested in one goal create use array indices' "$G54_GO"
+  g54_one "54b: so does its reason for indices" 'Within one goal create, use position indices' "$G54_GO"
+  g54_one "54b: so does its workflow" 'Use indices [0, 1, 2] within one goal create' "$G54_GO"
 
   # --- 54c: the workflow's limitations line agrees with creating-tasks ---
   g54_one "54c: a new task can join an open goal, never by parent_id" \
