@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.55.0] - 2026-12-23
+
 ### Changed
 
 - **Every edge case needs a unit test** (W3353, a port of the rule in stride W3346). An edge case is a known boundary condition, so a unit test settles it; exploratory testing is there to discover the unknown. Step 4 of `stride-workflow` now asks for a unit test for every `edge_cases` entry, and the self-check in `stride-completing-tasks` for one `Edge case: <entry> — <unit test>` line per entry in `completion_notes`. An entry's own text cannot excuse it from its test, and a test uses made-up values, never a credential an entry names.
