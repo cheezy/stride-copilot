@@ -172,6 +172,8 @@ A decomposed task MAY also carry an optional free-form `technical_details` objec
 
 Produce the final output matching the Stride API batch creation schema.
 
+**When the goal already exists,** because the caller says so, still return one goal object with every task inside it, whatever their number. The caller creates only the tasks, one at a time with `parent_goal`, and never sends the goal object, which would make a second goal.
+
 **Single goal format (POST /api/tasks):**
 
 The goal goes under the `task` root key; `agent_name` rides at the top level beside it, set to the plugin's own agent name — the exact same plain value sent as `agent_name` on claim and complete (never the `ai_agent:<model>` token form).

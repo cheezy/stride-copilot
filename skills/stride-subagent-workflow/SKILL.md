@@ -157,6 +157,7 @@ Provide the agent with:
 - The task's `where_context` text
 - The task's `patterns_to_follow` text
 - The project's technology stack context
+- Whether the goal already exists (a claimed goal, or a claimed task with a `parent_id`)
 
 The decomposer will return an ordered list of child tasks with:
 - Titles and descriptions for each task
@@ -170,7 +171,7 @@ The decomposer will return an ordered list of child tasks with:
 3. Each child task follows its own row in the Decision Matrix when claimed
 
 **Skip decomposition when:**
-- Task type is `work` or `defect` (already at implementation level)
+- Task type is `work` or `defect` (already at implementation level), unless it is `large` with no child tasks or has a 25+ hour estimate
 - Goal already has child tasks (already decomposed)
 - Task complexity is `small` or `medium` without a 25+ hour estimate
 

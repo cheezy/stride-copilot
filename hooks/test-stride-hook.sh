@@ -12819,6 +12819,12 @@ else
     'tasks that belong to a goal that already exists all stay in it' "$(cat "$G54_DEF")"
   g54_one "54b: the children of a task that already has a goal join that goal" \
     'A claimed task with a `parent_id` already has a goal, and its children join that goal' "$G54_SW"
+  g54_one "54b: Phase 0 tells the decomposer whether the goal exists" \
+    '- Whether the goal already exists (a claimed goal, or a claimed task with a `parent_id`)' "$G54_SW"
+  g54_one "54b: the decomposer knows an existing goal's object is never sent" \
+    'The caller creates only the tasks, one at a time with `parent_goal`, and never sends the goal object' "$(cat "$G54_DEF")"
+  g54_one "54b: Phase 0 does not skip a large work or defect task" \
+    '(already at implementation level), unless it is `large` with no child tasks or has a 25+ hour estimate' "$G54_SW"
 
   # --- 54c: the workflow's limitations line agrees with creating-tasks ---
   g54_one "54c: a new task can join an open goal, never by parent_id" \
