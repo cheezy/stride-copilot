@@ -12825,6 +12825,11 @@ else
     'The caller creates only the tasks, one at a time with `parent_goal`, and never sends the goal object' "$(cat "$G54_DEF")"
   g54_one "54b: Phase 0 does not skip a large work or defect task" \
     '(already at implementation level), unless it is `large` with no child tasks or has a 25+ hour estimate' "$G54_SW"
+  g54_one "54b: creating-goals uses indices only inside one goal create" '### Within one goal create (use array indices):' "$G54_GO"
+  g54_one "54b: and identifiers for a task added later" 'A task added later with `parent_goal` uses identifiers instead:' "$G54_GO"
+  g54_one "54b: its decision card agrees" 'Within one goal create → Use indices [0, 1, 2]' "$G54_GO"
+  g54_one "54b: Phase 0 does not skip a small or medium goal" \
+    'Task complexity is `small` or `medium` without a 25+ hour estimate, unless the type is `goal`' "$G54_SW"
 
   # --- 54c: the workflow's limitations line agrees with creating-tasks ---
   g54_one "54c: a new task can join an open goal, never by parent_id" \
