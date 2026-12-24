@@ -5922,7 +5922,9 @@ if ($g31Missing.Count -gt 0) {
         $g31ShHook = Join-Path $ScriptDir 'stride-hook.sh'
         foreach ($g31V in $g31Values) {
             $g31Mine = ConvertTo-ShSingleQuoted -Value $g31V
-            $g31Theirs = (& bash -c 'source "$1" >/dev/null 2>&1; sq_escape "$2"' _ $g31ShHook $g31V | Out-String)
+            # The empty argument is the phase. Without it the hook reads this
+            # shell's $1 as one, and exits where the folder has a .stride.md.
+            $g31Theirs = (& bash -c 'source "$1" "" >/dev/null 2>&1; sq_escape "$2"' _ $g31ShHook $g31V | Out-String)
             $g31Theirs = $g31Theirs -replace "\r?\n\z", ''
             $g31Parity += $(if ($g31Mine -ceq $g31Theirs) { 'ok;' } else { "BAD[$g31V];" })
             [System.IO.File]::WriteAllText($g31Probe, "PROBE=$g31Mine`n")
