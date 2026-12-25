@@ -4438,7 +4438,8 @@ try {
     $r = Invoke-G23Claim -Dir $d -Command $G23CmdFile -Stdout '{"data":{"id":41,"identifier":"W4001","ti'
     Assert-Eq "g23e: a truncated claim does not write the earlier claim's file" '<absent>' (Get-G23Text (Join-Path $d '.stride/.task-W4000.json'))
     Assert-Eq "g23e: nor a file for the claim it cannot prove" '<absent>' (Get-G23Text (Join-Path $d '.stride/.task-W4001.json'))
-    Assert-Contains "g23e: and says why on stderr" 'no task file written' $r.Stderr
+    # (D515) The claim warning names the missing task file, so stderr stays empty.
+    Assert-Eq "g23e: and says why once, in the claim warning" 'True|' "$($r.Stdout.Contains('.json may be missing'))|$($r.Stderr)"
     $d = New-G23Project
     [System.IO.File]::WriteAllText((Join-Path $d '.stride/.last-api-response.json'), $G23Ok)
     $null = Invoke-G23Claim -Dir $d -Command (Get-G23ArgCmd 'W123') -Stdout '{"data":{"id":77,"identifier":"W1'
@@ -6364,6 +6365,247 @@ $null = Wait-G32File (Join-Path $g32D '.stride/.heartbeat-notice')
 Assert-Eq "32s: the notice holds the task:claim pair and the code" "4242:777 claim_expired`n" ([IO.File]::ReadAllText((Join-Path $g32D '.stride/.heartbeat-notice')))
 $g32R = Invoke-G32 $g32D -Phase 'heartbeat-post'
 Assert-Eq "32s: the stop message is the bash twin's bytes, LF only" "False|$g32StopJson`n" "$($g32R.Stdout.Contains([string][char]13))|$($g32R.Stdout)"
+Reset-G32
+
+# ============================================================
+# Test Group 37: D515 -- the claim id survives other text in the output
+# (a port of stride D511; mirrors bash Group 55)
+# ============================================================
+# Placed here, before Group 32's stand-in API stops, because it uses it. Every
+# case is one claim against a fresh project whose env cache names an EARLIER
+# claim (task 1). Only bash 55n covers a hook with no temp file, which this half
+# never makes, and only bash 55q the docs and the byte comparison of the halves.
+Write-Host ""
+Write-Host "=== Test Group 37: D515 the claim reply inside mixed output ==="
+Reset-G32
+
+$g37Reply = '{"data":{"id":4242,"identifier":"W9001","title":"say \"hi\" {\"data\":{\"id\":1}}","status":"in_progress","technical_details":{"n":1.50}},"hook":{"name":"before_doing","env":{"AGENT_NAME":"GitHub Copilot"}},"claim_id":777}'
+$g37ReplyOld = '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress"},"hook":{"name":"before_doing","env":{}}}'
+$g37Listing = "total 8`n-rw-r--r-- 1 u staff 5 Dec 24 .task-W1.json`n`"odd name {.txt"
+$g37Warning = "Stride: the hook could not save a claim id from this claim command. If the claim succeeded, it gets no heartbeats and no step events, so it can expire during the work, and its .stride/.task-<IDENTIFIER>.json may be missing. To repair it, check that TASK_ID in .stride-env-cache is this task's id, then append TASK_CLAIM_ID='<claim_id>' there with the claim_id from this claim's own reply, only if it is a whole number (digits only). Next time, let the claim command print nothing but the reply."
+$g37WarnJson = '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"' + $g37Warning + '"},"systemMessage":"' + $g37Warning + '"}'
+$g37Curl = "curl -sS -X POST $g32Api/api/tasks/claim -d @c.json | tee r.json"
+$g37Named = "curl -sS -X POST $g32Api/api/tasks/claim -d '{`"identifier`":`"W9001`"}'"
+
+# One claim: its hook result in $g37R, its env cache in $g37Cache. Returns
+# "exit code|cached ids|task files|warned", where warned is yes when stdout is
+# exactly the one warning document, no when it is empty, and in both cases
+# stderr is empty too.
+function Invoke-G37 {
+    param([string]$Stdout, [string]$Known = '1', [string]$Saved = '', [string]$Cmd = $g37Curl)
+    $script:g37D = New-G32Project 'g37'
+    [IO.File]::WriteAllText((Join-Path $g37D '.stride-env-cache'), "TASK_ID='1'`nTASK_IDENTIFIER='W1'`nTASK_CLAIM_ID='$Known'`n")
+    [IO.File]::WriteAllText((Join-Path $g37D '.stride/.loop-state.json'), "{}`n")
+    [IO.File]::WriteAllText((Join-Path $g37D '.stride/.step-sent.4242.777.claim'), '')
+    if ($Saved) { [IO.File]::WriteAllText((Join-Path $g37D '.stride/.last-api-response.json'), $Saved) }
+    $script:g37In = @{ session_id = 's'; tool_input = @{ command = $Cmd }; tool_response = @{ stdout = $Stdout } } | ConvertTo-Json -Compress -Depth 5
+    return (Invoke-G37Again)
+}
+function Invoke-G37Again {
+    $script:g37R = Invoke-HookScript -InputJson $g37In -Phase 'post' -ProjectDir $g37D
+    $script:g37Cache = [IO.File]::ReadAllText((Join-Path $g37D '.stride-env-cache'))
+    $ids = @($g37Cache -split "`r?`n" | Where-Object { $_ -cmatch '^TASK_(CLAIM_)?ID=' }) -join ' '
+    $files = @(Get-ChildItem -Force -LiteralPath (Join-Path $g37D '.stride') -Filter '.task-*' | ForEach-Object { $_.Name }) -join ' '
+    $both = $g37R.Stdout + '|' + $g37R.Stderr
+    $warned = if ($both -ceq "$g37WarnJson`n|") { 'yes' } elseif ($both -ceq '|') { 'no' } else { "other: $both" }
+    return "$($g37R.ExitCode)|$ids|$files|$warned"
+}
+function Get-G37TaskFile { Get-Content -Raw -LiteralPath (Join-Path $g37D '.stride/.task-W9001.json') -ErrorAction SilentlyContinue }
+function Get-G37Json { param([string]$Json, [string]$Key) return [regex]::Match($Json, '"' + $Key + '":\s*"?(\w+)').Groups[1].Value }
+function Get-G37Last { if (Test-Path -LiteralPath $g32Log) { Get-G32Last } else { [PSCustomObject]@{ path = ''; body = '{}' } } }
+
+$g37Saved = "0|TASK_ID='4242' TASK_CLAIM_ID='777'|.task-W9001.json|no"
+$g37Old = "0|TASK_ID='4242'|.task-W9001.json|no"
+$g37Lost = "0|TASK_ID='1'||yes"
+$g37Refused = "0|TASK_ID='1'||no"
+$g37Bare = "0|TASK_ID='4242'|.task-W9001.json|yes"
+$g37SavedFile = '{"data":{"id":5151,"identifier":"W9002","title":"old"},"hook":{"name":"before_doing"},"claim_id":888}'
+
+# 37a: a reply on its own behaves as before, and other text changes nothing.
+Assert-Eq "37a: Clean reply: a claim command that prints only the reply saves the claim id, the task and the task file" $g37Saved (Invoke-G37 $g37Reply)
+$g37CleanCache = $g37Cache
+$g37CleanTask = Get-G37TaskFile
+Assert-Contains "37a: Clean reply: the task file keeps numbers as sent" '"n":1.50' $g37CleanTask
+$null = Invoke-G37 "$g37Listing`n$g37Reply"
+Assert-Eq "37b: Text before: a listing before the reply gives the same env cache and task file" "$g37CleanCache|$g37CleanTask" "$g37Cache|$(Get-G37TaskFile)"
+$null = Invoke-G37 ''
+$g37In = '{"tool_input":{"command":"curl ' + $g32Api + '/api/tasks/claim"},"tool_response":' + $g37Reply + '}'
+Assert-Eq "37a: Clean reply: a tool response that is the reply object itself saves them too" $g37Saved (Invoke-G37Again)
+
+$g37Pretty = ($g37Reply | ConvertFrom-Json | ConvertTo-Json -Depth 10) -replace "`r", ''
+Assert-Eq "37a: Clean reply: the same reply indented saves the claim id, the task and the task file" $g37Saved (Invoke-G37 $g37Pretty)
+$g37Nested = '{"data":{"id":9,"identifier":"W9"},"claim_id":5,"hook":{"name":"before_doing"}}'
+$g37Holder = $g37Reply.Replace('"n":1.50', '"l":[{"b":"c"},' + $g37Nested + ']')
+$g37Plant = '{"data":{"id":4242,"identifier":"W9001","technical_details":{"data":{"id":9,"identifier":"W9"},"claim_id":5,"hook":{"name":"before_doing"}},"title":"cut he'
+$g37Cut = $g37Reply.Substring(0, $g37Reply.IndexOf('"hook"'))
+$g37Error = '{"error":"no_tasks"}'
+
+# 37b-37e and 37j: output that holds this call's own reply.
+foreach ($g37C in @(
+        @('37b: Text before: a directory listing before the reply', "$g37Listing`n$g37Reply"),
+        @('37b: Text before: an echoed line with braces and quotes before the reply', "claiming {`"W9001`"} with `"quotes`" and } braces {`n$g37Reply"),
+        @('37b: Text before: an exit code before the reply', "Exit code: 0`nOutput:`n$g37Reply"),
+        @("37b: Text before: a tag on the reply's own line", "say `"x`" [claim] $g37Reply"),
+        @('37b: Text before: an unfinished JSON file before the reply', "{`n  `"a`": 1,`n  `"b`": {`n$g37Reply"),
+        @('37c: Text after: an echoed line after the reply', "$g37Reply`ndone `"ok`" {`n"),
+        @("37c: Text after: a status code printed by curl -w on the reply's last line", "${g37Reply}200"),
+        @('37c: Text after: a status code on a line of its own', "$g37Reply`n200"),
+        @("37c: Text after: a shell tool's own exit line", "$g37Reply`n<exited with exit code 0>"),
+        @('37c: Text on both sides: an indented reply between two lines', "x`n$g37Pretty`nend"),
+        @('37d: Other JSON: a different JSON object before the reply', "{`"ok`":true}`n[1,2]`n$g37Reply"),
+        @("37d: Other JSON: another endpoint's response before the reply", "{`"data`":{`"id`":5,`"identifier`":`"W5`",`"title`":`"a task`"}}`n$g37Reply"),
+        @('37d: Other JSON: a bare task and an empty object before the reply', "{`"id`":5,`"identifier`":`"W5`"}`n{}`n$g37Reply"),
+        @('37d: Other JSON: a bare task and an empty object after the reply', "$g37Reply`n{}`n{`"id`":5,`"identifier`":`"W5`"}"),
+        @('37d: Other JSON: an object with a claim_id but no task id before the reply', "{`"data`":{`"n`":1},`"claim_id`":5}`n$g37Reply"),
+        @('37e: Same reply twice: a reply printed twice', "$g37Reply`n$g37Reply"),
+        @('37e: Same reply twice: with no line break between them', "$g37Reply$g37Reply"),
+        @('37e: Same reply twice: once indented and once not', "$g37Pretty`n$g37Reply"),
+        @('37g: a whole reply whose task text holds JSON shaped like another reply', "notes $g37Holder"),
+        @("37j: Stale reply: this call's own reply beside an earlier saved one", "$g37Listing`n$g37Reply", '1', $g37SavedFile),
+        @('37j: Stale reply: a claim id that only starts like the stored one', $g37Reply, '7770'))) {
+    Assert-Eq "$($g37C[0]) saves the claim id, the task and the task file" $g37Saved `
+        (Invoke-G37 $g37C[1] $(if ($g37C.Count -gt 2) { $g37C[2] } else { '1' }) $(if ($g37C.Count -gt 3) { $g37C[3] } else { '' }))
+}
+
+# 37d-37k: output with no usable reply. A saved response has always supplied the
+# task's identity lines (the last field), never the claim id.
+foreach ($g37C in @(
+        @('37d: Other JSON: an unrelated object alone', '{"ok":true}'),
+        @('37f: Two replies: two replies for different tasks', "$($g37Reply.Replace('4242', '5151'))`n$g37Reply"),
+        @('37f: Two replies: two replies with different claim ids for one task', "$g37Reply`n$($g37Reply.Replace('777', '778'))"),
+        @('37f: Two replies: one with a claim id and one without', "$g37Reply`n$g37ReplyOld"),
+        @('37g: Cut-off reply: a reply that lost its end', $g37Cut),
+        @('37g: Cut-off reply: a reply that lost its end around text shaped like a claim reply', $g37Plant),
+        @('37g: Cut-off reply: the same with text after the cut', "$g37Plant`nDone `"x`"`n"),
+        @("37g: Cut-off reply: a reply that lost its start, even when a task's own text holds JSON shaped like a claim reply,", $g37Plant.Substring($g37Plant.IndexOf('4242,') + 5)),
+        @('37g: Cut-off reply: a reply that lost its start before such text in a list', $g37Holder.Substring($g37Holder.IndexOf('"b":') + 4)),
+        @('37g: Cut-off reply: a reply that starts exactly at such text', $g37Holder.Substring($g37Holder.IndexOf($g37Nested))),
+        @('37g: Cut-off reply: a reply wrapped so that such text starts a line', $g37Holder.Replace($g37Nested, "`n$g37Nested").TrimEnd('}')),
+        @('37g: Cut-off reply: a reply inside a list', "[$g37Reply]"),
+        @('37g: Cut-off reply: a reply that lost both ends, the end right after such text,', "`"b`"},$g37Nested"),
+        @('37g: Cut-off reply: a reply with its middle left out before such text', "$g37Plant ... 120 characters omitted ... $g37Nested"),
+        @('37g: thousands of unfinished objects, given up on rather than read to the end each time,', ("{`"a`":{`n" * 3000 + $g37Reply)),
+        @("37i: Refused claim: an earlier reply printed before this claim's error", "$g37Reply`n$g37Error"),
+        @('37i: Refused claim: an error followed by a retry that cannot be read', "$g37Error`n{`"id`":4242,`"claim_id`":777}"),
+        @('37i: Refused claim: an error after a cut-off reply', "$g37Plant`n$g37Error"),
+        @('37j: Stale reply: a response saved by an earlier call is never used for the claim id, so an empty output', '', '1', $g37SavedFile, '5151'),
+        @('37j: Stale reply: a cut-off reply beside a saved whole copy', $g37Cut, '1', $g37Reply, '4242'),
+        @('37j: Stale reply: a reply that repeats the claim id already stored', $g37Reply, '777'),
+        @('37j: Stale reply: the same among other text', "$g37Listing`n$g37Reply", '777'),
+        @('37k: No reply: empty output', ''),
+        @('37k: No reply: output with no JSON', 'could not resolve host'))) {
+    $g37Want = if ($g37C.Count -gt 4) { "0|TASK_ID='$($g37C[4])'||yes" } else { $g37Lost }
+    Assert-Eq "$($g37C[0]) saves no claim id or task file, and warns" $g37Want `
+        (Invoke-G37 $g37C[1] $(if ($g37C.Count -gt 2) { $g37C[2] } else { '1' }) $(if ($g37C.Count -gt 3) { $g37C[3] } else { '' }))
+}
+foreach ($g37None in @('4242', 'true', 'null', '"text"', '{}', '[]', '{"data":[{"id":5}]}')) {
+    Assert-Eq "37k: No reply: output that is only $g37None saves no claim id or task file, and warns" $g37Lost (Invoke-G37 $g37None)
+    [IO.File]::WriteAllText((Join-Path $g37D '.stride.md'), "## before_doing`n``````bash`ntouch ran`n```````n")
+    $null = Invoke-G37Again
+    Assert-Eq "37k: No reply: and it neither stops the hook nor skips before_doing" '0|True|False' `
+        "$($g37R.ExitCode)|$(Test-Path (Join-Path $g37D 'ran'))|$(Test-Path (Join-Path $g37D '.stride/.loop-state.json'))"
+}
+Assert-Eq "37k: No reply: the task without its envelope saves the task but no claim id, and warns" $g37Bare `
+    (Invoke-G37 (($g37Reply | ConvertFrom-Json).data | ConvertTo-Json -Compress -Depth 5))
+foreach ($g37None in @('', ',"tool_response":{}')) {
+    $null = Invoke-G37 ''
+    [IO.File]::WriteAllText((Join-Path $g37D '.stride-env-cache'), "TASK_ID='1'`nTASK_CLAIM_ID='1'`n")
+    $g37In = '{"tool_input":{"command":"curl ' + $g32Api + '/api/tasks/claim"}' + $g37None + '}'
+    Assert-Eq "37k: No reply: an event with no output member [$g37None] saves no claim id or task file, and warns" $g37Lost (Invoke-G37Again)
+}
+
+# 37h: an older server's reply carries no claim_id.
+Assert-Eq "37h: Older server: a reply with no claim_id saves none and prints no warning" $g37Old (Invoke-G37 $g37ReplyOld)
+Assert-Eq "37h: Older server: the same reply among other text saves none and prints no warning" $g37Old (Invoke-G37 "$g37Listing`n$g37ReplyOld`n200")
+Assert-Eq "37h: Older server: nor does the same reply printed twice" $g37Old (Invoke-G37 "$g37ReplyOld`n$g37ReplyOld")
+
+# 37i: a refused claim.
+Assert-Eq "37i: Refused claim: an error body saves nothing and prints no warning" $g37Refused (Invoke-G37 $g37Error)
+Assert-Eq "37i: Refused claim: an error body as the last output saves none and prints no warning" $g37Refused (Invoke-G37 "$g37Listing`n${g37Error}409")
+Assert-Eq "37i: Refused claim: nor does a body with an errors member" $g37Refused (Invoke-G37 '{"errors":{"identifier":["is invalid"]}}')
+foreach ($g37None in @('null', '""', '[]', '{}', 'false')) {
+    $g37WithError = $g37Reply.Substring(0, $g37Reply.Length - 1) + ",`"error`":$g37None}"
+    Assert-Eq "37i: Refused claim: a reply whose error member is $g37None is still a successful claim" $g37Saved (Invoke-G37 $g37WithError)
+    Assert-Eq "37i: Refused claim: the same among other text" $g37Saved (Invoke-G37 "x`n$g37WithError`n{`"ok`":true,`"error`":$g37None}")
+    Assert-Eq "37i: Refused claim: an errors member of $g37None alone reports no refusal, so it warns" $g37Lost (Invoke-G37 "{`"errors`":$g37None}")
+}
+
+# 37l: output the host moved to a file.
+$g37Large = Join-Path $g32Dir 'large mixed.txt'
+$g37Whole = Join-Path $g32Dir 'large.txt'
+[IO.File]::WriteAllText($g37Large, "$g37Listing`n$g37Reply`n")
+[IO.File]::WriteAllText($g37Whole, $g37Reply)
+$g37Wrap = "<persisted-output>`nOutput too large (46.2KB). Full output saved to: "
+Assert-Eq "37l: Saved output: a listing and the reply in the file, and a command that names the task, saves them" $g37Saved (Invoke-G37 "$g37Wrap$g37Large`n`nPreview:`ntotal 8" '1' $g37SavedFile $g37Named)
+Assert-Eq "37l: Saved output: so does the reply alone in the file" $g37Saved (Invoke-G37 "$g37Wrap$g37Whole`n" '1' $g37SavedFile $g37Named)
+Assert-Eq "37l: Saved output: and a notice in other words" $g37Saved (Invoke-G37 "Output too large to read at once (46 KB). Saved to: $g37Large`nPreview:" '1' '' $g37Named)
+foreach ($g37F in @($g37Large, $g37Whole)) {
+    Assert-Eq "37l: Saved output: a command that names no identifier saves no claim id or task file, and warns" "0|TASK_ID='4242'||yes" (Invoke-G37 "$g37Wrap$g37F")
+    Assert-Eq "37l: Saved output: nor does one that names another task" "0|TASK_ID='4242'||yes" (Invoke-G37 "$g37Wrap$g37F" '1' '' $g37Named.Replace('W9001', 'W48'))
+}
+Assert-Eq "37l: Saved output: a notice the command printed itself, below other text, is not one" $g37Lost (Invoke-G37 "notes`nFull output saved to: $g37Whole" '1' '' $g37Named)
+Assert-Eq "37l: Saved output: nor is a notice that names no file" $g37Lost (Invoke-G37 "Full output saved to: $(Join-Path $g32Dir 'missing.txt')" '1' '' $g37Named)
+
+# 37m: the checks of the reply are unchanged.
+foreach ($g37Bad in @('0', '-3', '1.5', '"777"', '"777; rm -rf"', 'true', '[777]', '1234567890123456789', '1234567890123456789012')) {
+    Assert-Eq "37m: a claim_id of $g37Bad is not kept: the task is, and it warns" $g37Bare (Invoke-G37 $g37Reply.Replace('777', $g37Bad))
+}
+Assert-Eq "37m: a reply for a task the command did not name saves no claim id or task file, and warns" "0|TASK_ID='4242'||yes" `
+    (Invoke-G37 "$g37Listing`n$g37Reply" '1' '' $g37Named.Replace('W9001', 'W48'))
+$null = Invoke-G37 $g37ReplyOld '1' '' $g37Named.Replace('W9001', 'W48')
+Assert-Eq "37m: an older server's reply for such a task keeps the line that no task file was written" `
+    '|stride-hook: this claim could not prove the response is its own task; no task file written' "$($g37R.Stdout)|$($g37R.Stderr.Trim())"
+
+# 37n: the warning is one fixed line, beside the section's own result.
+$g37State = Invoke-G37 "secret_reply_text $g32Token $g32Api"
+Assert-Eq "37n: Warning text: the warning holds no reply text, token or URL" "$g37Lost|False" ("$g37State|" + [string](($g37R.Stdout + $g37R.Stderr) -match "secret_reply_text|$g32Token|http|127\.0\.0\.1"))
+Assert-Eq "37n: Warning text: it carries no decision" 'hookSpecificOutput,systemMessage' (@([regex]::Matches($g37R.Stdout, '[{,]"(\w+)":[{"]') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -cne 'hookEventName' -and $_ -cne 'additionalContext' }) -join ',')
+foreach ($g37C in @(@('true', '0', 'success', ''), @('false', '2', 'failed', "stride-hook: $g37Warning"))) {
+    [IO.File]::WriteAllText((Join-Path $g37D '.stride.md'), "## before_doing`n``````bash`n$($g37C[0])`n```````n")
+    $null = Invoke-G37Again
+    Assert-Eq "37n: a section of '$($g37C[0])' keeps its result and exit code beside the warning" "$($g37C[1])|before_doing|$($g37C[2])|True|$($g37C[3])" `
+        "$($g37R.ExitCode)|$(Get-G37Json $g37R.Stdout 'hook')|$(Get-G37Json $g37R.Stdout 'status')|$($g37R.Stdout.Contains('"systemMessage":"' + $g37Warning + '"'))|$(@($g37R.Stderr -split "`r?`n" | Where-Object { $_ -match 'could not save' }) -join '')"
+}
+
+# The repair it names, done by hand, gives the claim its heartbeats back.
+$null = Invoke-G37 (($g37Reply | ConvertFrom-Json).data | ConvertTo-Json -Compress -Depth 5)
+[IO.File]::AppendAllText((Join-Path $g37D '.stride-env-cache'), "TASK_CLAIM_ID='777'`n")
+Remove-Item -Force (Join-Path $g37D '.stride/.heartbeat-last') -ErrorAction SilentlyContinue
+Reset-G32
+$null = Invoke-G32 $g37D
+$null = Wait-G32 1
+$g37L = Get-G37Last
+Assert-Eq "37n: Warning text: the repair it names brings the heartbeats back" '/api/tasks/4242/activity 777' "$($g37L.path) $(Get-G37Json $g37L.body 'claim_id')"
+
+# 37o (integration): the id reaches the step event and the heartbeat.
+$null = Invoke-G37 "$g37Listing`n$g37Reply`n200"
+Remove-Item -Force (Join-Path $g37D '.stride/.step-sent.4242.777.claim')
+[IO.File]::WriteAllText((Join-Path $g37D '.stride-env-cache'), "TASK_ID='1'`nTASK_CLAIM_ID='1'`n")
+Reset-G32
+$null = Invoke-G37Again
+$null = Wait-G32 1
+$g37L = Get-G37Last
+Assert-Eq "37o: a claim whose output has text before and after the reply sends its claim step event" 'claim 777' "$(Get-G37Json $g37L.body 'step') $(Get-G37Json $g37L.body 'claim_id')"
+Start-Sleep -Milliseconds 500
+Reset-G32
+Set-G32Stamp $g37D -61
+$null = Invoke-G32 $g37D
+$null = Wait-G32 1
+$g37L = Get-G37Last
+Assert-Eq "37o: and, run through the whole hook, is followed by a heartbeat with the new claim id" '/api/tasks/4242/activity 777' "$($g37L.path) $(Get-G37Json $g37L.body 'claim_id')"
+
+# 37p: a command that only reads text naming the endpoint is no claim.
+foreach ($g37Cmd in @('grep -rn "/api/tasks/claim" docs', 'cd docs && rg /api/tasks/claim | head -5', 'sed -n 1,5p docs/api/tasks/claim.md; ls',
+        'grep -rn "curl.*/api/tasks/claim" docs 2>&1 && ls &> f', "  cat docs/api/tasks/claim.md`n`nwc -l f", 'Select-String /api/tasks/claim README.md')) {
+    Assert-Eq "37p: [$g37Cmd] leaves the held claim alone and prints no warning" "0|TASK_ID='1' TASK_CLAIM_ID='555'||no|True" `
+        "$(Invoke-G37 'docs/a.md:3: POST /api/tasks/claim' '555' '' $g37Cmd)|$(Test-Path (Join-Path $g37D '.stride/.loop-state.json'))"
+}
+$g37U = 'https://x.invalid/api/tasks/claim'
+foreach ($g37Cmd in @("echo hi; curl $g37U", "python3 claim.py $g37U", "grep x f; wget -qO- $g37U", "cat c.json | http POST $g37U", "cat f & wget -qO- $g37U",
+        "ls`nwget -qO- $g37U", "cat `"`$(wget -qO- $g37U)`"", "cat <(wget -qO- $g37U)", "cat ``wget -qO- $g37U``", "{ wget -qO- $g37U; }",
+        "echo {wget,$g37U}", "cat a\>& wget -qO- $g37U", "grepx $g37U", "grep $('a' * 5000) $g37U")) {
+    Assert-Eq "37p: [$($g37Cmd.Substring(0, [Math]::Min(60, $g37Cmd.Length)))] is still a claim" $g37Saved (Invoke-G37 $g37Reply '1' '' $g37Cmd)
+}
 Reset-G32
 
 Stop-Job $g32Job -ErrorAction SilentlyContinue

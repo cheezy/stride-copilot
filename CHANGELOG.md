@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A claim keeps its claim id when the command prints other text** (D515, a port of stride D511). The claim hook read the command's whole output as one JSON document, so a directory listing before the curl, or a line after it, lost the claim id, the `.stride/.task-<IDENTIFIER>.json` file and the attachments with no warning. The claim then sent no heartbeats and no step events and could expire during the work. The hook now takes the one claim reply out of that call's own output, also when the host moved a large output to a file. It never uses a response saved by an earlier call, nor an object inside a reply that lost its beginning or end, and the check that the reply's task is the one being recorded is unchanged. `stride-hook.ps1` does the same.
+- **A claim that ends without its id says so** (D515). When there is no reply, a cut-off one, two that differ, or one that repeats the claim id already stored, the hook adds one fixed line to its JSON result (`additionalContext` and `systemMessage`, and stderr when the `before_doing` section failed): what the claim loses and how to repair it. It quotes no reply text, token or URL, and never changes the exit code. An older server's reply with no `claim_id`, and a refused claim, print nothing. The line takes the place of `could not prove the response is its own task` where both would have named one cause.
+- **Reading about the claim endpoint is no longer taken for a claim** (D515). A `grep` or `cat` whose text held `/api/tasks/claim` took the held claim's id out of `.stride-env-cache`, so its heartbeats stopped. A command that only runs listed readers is now ignored; anything the hook cannot be sure of is still taken for a claim.
+- `stride-hook.ps1` no longer keeps an earlier claim's id when the claim's output is only a number, `true` or `{}`, or when the event has no tool response. It no longer stops with an error on an empty tool response, no longer caches a blank task id when `data` is a list, and still writes the env cache when the reply leaves out a task field (D515).
+- A claim id of more than 18 digits is refused by both hooks; the bash half used to store it (D515).
+
+### Changed
+
+- `stride-claiming-tasks` says that the claim command prints nothing but the reply, and no longer offers `--output` for a claim, which hides the reply from the hook (D515).
+
 ## [2.56.0] - 2026-12-23
 
 ### Added

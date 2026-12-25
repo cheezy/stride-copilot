@@ -7034,7 +7034,9 @@ else
   g28_claim "$G28_D" "$G28_CMD_FILE" '{"data":{"id":41,"identifier":"W4001","ti'
   g28_absent "28e: a truncated claim does not write the earlier claim's file" "$G28_D/.stride/.task-W4000.json"
   g28_absent "28e: nor a file for the claim it cannot prove" "$G28_D/.stride/.task-W4001.json"
-  assert_contains "28e: and says why on stderr" "no task file written" "$G28_ERR"
+  # (D515) The claim warning names the missing task file, so stderr stays empty.
+  assert_eq "28e: and says why once, in the claim warning" "1|" \
+    "$(printf '%s\n' "$G28_OUT" | grep -c '.json may be missing')|$G28_ERR"
   G28_D=$(g28_proj)
   printf '%s' "$G28_OK" > "$G28_D/.stride/.last-api-response.json"
   g28_claim "$G28_D" "$(g28_cmd_arg W123)" '{"data":{"id":77,"identifier":"W1'
@@ -12856,6 +12858,375 @@ else
   done
   assert_eq "54d: no skill or agent shows a parent_id key in a request" "" \
     "$(grep -rlE --include='*.md' '"parent_id"[[:space:]]*:' "$G54_ROOT/skills" "$G54_ROOT/agents")"
+fi
+
+# ============================================================
+# Test Group 55: D515 -- the claim id survives other text in the output
+# (a port of stride D511)
+# ============================================================
+# Every case is one claim against a fresh project whose env cache names an
+# EARLIER claim (task 1), so a case also shows that nothing of that claim's id
+# is left. Driven against Group 49's stand-in API with its helpers.
+# test-stride-hook.ps1 Group 37 holds the same cases for the PowerShell half,
+# but for the two only bash has: no temp file for the section's result (55n) and
+# the parity and docs checks (55q).
+echo ""
+echo "=== Test Group 55: D515 the claim reply inside mixed output ==="
+
+unset CLAUDE_SESSION_ID
+G55_DIR="$TMPDIR_TEST/d515"
+mkdir -p "$G55_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G49_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 55: python3, curl, jq or Group 49's stand-in server missing"
+else
+  G49_SRV="$G55_DIR/srv"
+  G49_LOG="$G55_DIR/requests.log"
+  mkdir -p "$G49_SRV/api/tasks/4242"
+  python3 "$G49_DIR/srv.py" "$G49_SRV" "$G55_DIR/port" "$G49_LOG" > /dev/null 2>&1 &
+  G55_SRV_PID=$!
+  for _g55_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G55_DIR/port" ] && break
+    sleep 0.25
+  done
+  G49_API="http://127.0.0.1:$(cat "$G55_DIR/port" 2>/dev/null)"
+  G49_ACT="$G49_SRV/api/tasks/4242/activity"
+  g49_reset
+
+  G55_REPLY='{"data":{"id":4242,"identifier":"W9001","title":"say \"hi\" {\"data\":{\"id\":1}}","status":"in_progress","technical_details":{"n":1.50}},"hook":{"name":"before_doing","env":{"AGENT_NAME":"GitHub Copilot"}},"claim_id":777}'
+  G55_REPLY_OLD='{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress"},"hook":{"name":"before_doing","env":{}}}'
+  G55_LISTING=$'total 8\n-rw-r--r-- 1 u staff 5 Dec 24 .task-W1.json\n"odd name {.txt'
+  G55_WARNING="Stride: the hook could not save a claim id from this claim command. If the claim succeeded, it gets no heartbeats and no step events, so it can expire during the work, and its .stride/.task-<IDENTIFIER>.json may be missing. To repair it, check that TASK_ID in .stride-env-cache is this task's id, then append TASK_CLAIM_ID='<claim_id>' there with the claim_id from this claim's own reply, only if it is a whole number (digits only). Next time, let the claim command print nothing but the reply."
+  G55_WARN_JSON='{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"'"$G55_WARNING"'"},"systemMessage":"'"$G55_WARNING"'"}'
+  G55_CURL="curl -sS -X POST $G49_API/api/tasks/claim -d @c.json | tee r.json"
+
+  # g55_claim <name> <stdout> [cached claim id] [saved response] [command] [hook]
+  # Leaves the exit code, both streams, the cached ids and the task files of
+  # that claim in G55_*.
+  g55_claim() {
+    G55_D=$(g49_proj "55-$1")
+    printf "TASK_ID='1'\nTASK_IDENTIFIER='W1'\nTASK_CLAIM_ID='%s'\n" "${3:-1}" > "$G55_D/.stride-env-cache"
+    printf '{}\n' > "$G55_D/.stride/.loop-state.json"
+    : > "$G55_D/.stride/.step-sent.4242.777.claim"
+    [ -z "${4:-}" ] || printf '%s' "$4" > "$G55_D/.stride/.last-api-response.json"
+    printf '%s' "$2" | jq -Rsc --arg c "${5:-$G55_CURL}" \
+      '{session_id:"s55",tool_input:{command:$c},tool_response:{stdout:.}}' > "$G55_DIR/in.json"
+    g55_go "${6:-}"
+  }
+  g55_go() { # [hook]: runs in.json against $G55_D
+    local _run=(bash "$HOOK_SCRIPT")
+    case "${1:-}" in *.ps1) _run=(pwsh -NoProfile -File "$1") ;; esac
+    G55_OUT=$(CLAUDE_PROJECT_DIR="$G55_D" "${_run[@]}" post < "$G55_DIR/in.json" 2> "$G55_DIR/err")
+    G55_RC=$?
+    G55_ERR=$(cat "$G55_DIR/err")
+    G55_IDS=$(grep -E '^TASK_(CLAIM_)?ID=' "$G55_D/.stride-env-cache" 2>/dev/null | tr '\n' ' ')
+    G55_TASKS=$(cd "$G55_D/.stride" && ls -d .task-* 2>/dev/null | tr '\n' ' ')
+  }
+  # yes when stdout is exactly the one warning document, no when it is empty,
+  # and in both cases stderr is empty too.
+  g55_warned() {
+    case "$G55_OUT|$G55_ERR" in
+      "$G55_WARN_JSON|") echo yes ;;
+      "|") echo no ;;
+      *) echo "other: $G55_OUT|$G55_ERR" ;;
+    esac
+  }
+  g55_state() { printf '%s|%s|%s|%s' "$G55_RC" "$G55_IDS" "$G55_TASKS" "$(g55_warned)"; }
+  G55_SAVED="0|TASK_ID='4242' TASK_CLAIM_ID='777' |.task-W9001.json |no"
+  G55_OLD="0|TASK_ID='4242' |.task-W9001.json |no"
+  G55_LOST="0|TASK_ID='1' ||yes"
+  G55_REFUSED="0|TASK_ID='1' ||no"
+  g55_saved() { assert_eq "$1 saves the claim id, the task and the task file" "$G55_SAVED" "$(g55_state)"; }
+  g55_lost() { assert_eq "$1 saves no claim id or task file, and warns" "${2:-$G55_LOST}" "$(g55_state)"; }
+
+  # --- 55a: a reply on its own behaves as before ---
+  g55_claim a1 "$G55_REPLY"
+  g55_saved "55a: Clean reply: a claim command that prints only the reply"
+  G55_CLEAN_TASK=$(cat "$G55_D/.stride/.task-W9001.json")
+  G55_CLEAN_CACHE=$(cat "$G55_D/.stride-env-cache")
+  assert_eq "55a: Clean reply: the task file holds the task alone, its numbers and strings as sent" "say \"hi\" {\"data\":{\"id\":1}}|1.50" \
+    "$(jq -r .title "$G55_D/.stride/.task-W9001.json")|$(grep -o '"n":[0-9.]*' "$G55_D/.stride/.task-W9001.json" | cut -d: -f2)"
+  g55_claim a2 "$(printf '%s' "$G55_REPLY" | jq .)"
+  g55_saved "55a: Clean reply: the same reply indented"
+  g55_claim a3 "$G55_REPLY"
+  printf '%s' "$G55_REPLY" | jq -c --arg c "$G55_CURL" '{tool_input:{command:$c},tool_response:.}' > "$G55_DIR/in.json"
+  printf "TASK_ID='1'\nTASK_CLAIM_ID='1'\n" > "$G55_D/.stride-env-cache"; g55_go
+  g55_saved "55a: Clean reply: a tool response that is the reply object itself"
+
+  # --- 55b: text before the reply ---
+  g55_claim b1 "$G55_LISTING"$'\n'"$G55_REPLY"
+  g55_saved "55b: Text before: a directory listing before the reply"
+  assert_eq "55b: Text before: with the same env cache and task file as the reply on its own" "$G55_CLEAN_CACHE|$G55_CLEAN_TASK" \
+    "$(cat "$G55_D/.stride-env-cache")|$(cat "$G55_D/.stride/.task-W9001.json")"
+  g55_claim b2 $'claiming {"W9001"} with "quotes" and } braces {\n'"$G55_REPLY"
+  g55_saved "55b: Text before: an echoed line with braces and quotes before the reply"
+  g55_claim b3 $'Exit code: 0\nOutput:\n'"$G55_REPLY"
+  g55_saved "55b: Text before: an exit code before the reply"
+  g55_claim b4 "say \"x\" [claim] $G55_REPLY"
+  g55_saved "55b: Text before: a tag on the reply's own line"
+  g55_claim b5 $'{\n  "a": 1,\n  "b": {\n'"$G55_REPLY"
+  g55_saved "55b: Text before: an unfinished JSON file before the reply"
+
+  # --- 55c: text after the reply, and on both sides ---
+  g55_claim c1 "$G55_REPLY"$'\ndone "ok" {\n'
+  g55_saved "55c: Text after: an echoed line after the reply"
+  g55_claim c2 "${G55_REPLY}200"
+  g55_saved "55c: Text after: a status code printed by curl -w on the reply's last line"
+  g55_claim c3 "$G55_REPLY"$'\n200'
+  g55_saved "55c: Text after: a status code on a line of its own"
+  g55_claim c4 "$G55_REPLY"$'\n<exited with exit code 0>'
+  g55_saved "55c: Text after: a shell tool's own exit line"
+  g55_claim c5 "$(printf 'x\n%s\nend' "$(printf '%s' "$G55_REPLY" | jq .)")"
+  g55_saved "55c: Text on both sides: an indented reply between two lines"
+
+  # --- 55d: other JSON beside the reply ---
+  g55_claim d1 '{"ok":true}'$'\n[1,2]\n'"$G55_REPLY"
+  g55_saved "55d: Other JSON: a different JSON object before the reply is not taken for it, and the reply"
+  g55_claim d2 $'{"data":{"id":5,"identifier":"W5","title":"a task"}}\n'"$G55_REPLY"
+  g55_saved "55d: Other JSON: another endpoint's response before the reply is not taken for it, and the reply"
+  g55_claim d3 $'{"id":5,"identifier":"W5"}\n{}\n'"$G55_REPLY"
+  g55_saved "55d: Other JSON: a bare task and an empty object before the reply"
+  g55_claim d4 "$G55_REPLY"$'\n{}\n{"id":5,"identifier":"W5"}'
+  g55_saved "55d: Other JSON: a bare task and an empty object after the reply"
+  g55_claim d5 $'{"data":{"n":1},"claim_id":5}\n'"$G55_REPLY"
+  g55_saved "55d: Other JSON: an object with a claim_id but no task id before the reply"
+  g55_claim d6 '{"ok":true}'
+  g55_lost "55d: Other JSON: an unrelated object alone"
+
+  # --- 55e: the same reply twice ---
+  g55_claim e1 "$G55_REPLY"$'\n'"$G55_REPLY"
+  g55_saved "55e: Same reply twice: a reply printed twice counts as one and"
+  g55_claim e2 "$G55_REPLY$G55_REPLY"
+  g55_saved "55e: Same reply twice: with no line break between them"
+  g55_claim e3 "$(printf '%s' "$G55_REPLY" | jq .)"$'\n'"$G55_REPLY"
+  g55_saved "55e: Same reply twice: once indented and once not"
+
+  # --- 55f: two replies that differ ---
+  g55_claim f1 "${G55_REPLY/4242/5151}"$'\n'"$G55_REPLY"
+  g55_lost "55f: Two replies: two replies for different tasks"
+  g55_claim f2 "$G55_REPLY"$'\n'"${G55_REPLY/777/778}"
+  g55_lost "55f: Two replies: two replies with different claim ids for one task"
+  g55_claim f3 "$G55_REPLY"$'\n'"$G55_REPLY_OLD"
+  g55_lost "55f: Two replies: one with a claim id and one without"
+
+  # --- 55g: a cut-off reply. The planted object is task text shaped like a
+  # reply, inside a reply that was cut off around it. ---
+  _g55_nested='{"data":{"id":9,"identifier":"W9"},"claim_id":5,"hook":{"name":"before_doing"}}'
+  _g55_holder=$(printf '%s' "$G55_REPLY" | jq -c --argjson n "$_g55_nested" '.data.technical_details.l = [{b: "c"}, $n]')
+  _g55_plant='{"data":{"id":4242,"identifier":"W9001","technical_details":{"data":{"id":9,"identifier":"W9"},"claim_id":5,"hook":{"name":"before_doing"}},"title":"cut he'
+  g55_claim g1 "${G55_REPLY%\"hook\"*}"
+  g55_lost "55g: Cut-off reply: a reply that lost its end"
+  g55_claim g2 "$_g55_plant"
+  g55_lost "55g: Cut-off reply: a reply that lost its end around text shaped like a claim reply"
+  g55_claim g3 "$_g55_plant"$'\nDone "x"\n'
+  g55_lost "55g: Cut-off reply: the same with text after the cut"
+  g55_claim g4 "${_g55_plant#*4242,}"
+  g55_lost "55g: Cut-off reply: a reply that lost its start, even when a task's own text holds JSON shaped like a claim reply,"
+  g55_claim g5 "${_g55_holder#*\"b\":}"
+  g55_lost "55g: Cut-off reply: a reply that lost its start before such text in a list"
+  g55_claim g6 "{\"data\":{\"id\":9,${_g55_holder#*\"data\":\{\"id\":9,}"
+  g55_lost "55g: Cut-off reply: a reply that starts exactly at such text"
+  g55_claim g7 "$(printf '%s' "${_g55_holder%?}" | sed 's/},{"data"/},#{"data"/' | tr '#' '\n')"
+  g55_lost "55g: Cut-off reply: a reply wrapped so that such text starts a line"
+  g55_claim g8 "[$G55_REPLY]"
+  g55_lost "55g: Cut-off reply: a reply inside a list"
+  g55_claim g9 "\"b\"},$_g55_nested"
+  g55_lost "55g: Cut-off reply: a reply that lost both ends, the end right after such text,"
+  g55_claim g10 "$_g55_plant ... 120 characters omitted ... $_g55_nested"
+  g55_lost "55g: Cut-off reply: a reply with its middle left out before such text"
+  g55_claim g11 "notes $_g55_holder"
+  g55_saved "55g: a whole reply whose task text holds JSON shaped like another reply"
+  g55_claim g12 "$(printf '{"a":{\n%.0s' $(seq 1 3000))"$'\n'"$G55_REPLY"
+  g55_lost "55g: thousands of unfinished objects, given up on rather than read to the end each time,"
+
+  # --- 55h: an older server's reply carries no claim_id ---
+  g55_claim h1 "$G55_REPLY_OLD"
+  assert_eq "55h: Older server: a reply with no claim_id saves none and prints no warning" "$G55_OLD" "$(g55_state)"
+  g55_claim h2 "$G55_LISTING"$'\n'"$G55_REPLY_OLD"$'\n200'
+  assert_eq "55h: Older server: the same reply among other text saves none and prints no warning" "$G55_OLD" "$(g55_state)"
+  g55_claim h3 "$G55_REPLY_OLD"$'\n'"$G55_REPLY_OLD"
+  assert_eq "55h: Older server: nor does the same reply printed twice" "$G55_OLD" "$(g55_state)"
+
+  # --- 55i: a refused claim ---
+  g55_claim i1 '{"error":"no_tasks"}'
+  assert_eq "55i: Refused claim: an error body saves nothing and prints no warning" "$G55_REFUSED" "$(g55_state)"
+  g55_claim i2 "$G55_LISTING"$'\n{"error":"no_tasks"}409'
+  assert_eq "55i: Refused claim: an error body as the last output saves none and prints no warning" "$G55_REFUSED" "$(g55_state)"
+  g55_claim i3 '{"errors":{"identifier":["is invalid"]}}'
+  assert_eq "55i: Refused claim: nor does a body with an errors member" "$G55_REFUSED" "$(g55_state)"
+  g55_claim i4 "$G55_REPLY"$'\n{"error":"no_tasks"}'
+  g55_lost "55i: Refused claim: an earlier reply printed before this claim's error"
+  g55_claim i5 $'{"error":"no_tasks"}\n{"id":4242,"claim_id":777}'
+  g55_lost "55i: Refused claim: an error followed by a retry that cannot be read"
+  g55_claim i6 "$_g55_plant"$'\n{"error":"no_tasks"}'
+  g55_lost "55i: Refused claim: an error after a cut-off reply"
+  for _g55_none in null '""' '[]' '{}' false; do
+    g55_claim i7 "${G55_REPLY%\}},\"error\":$_g55_none}"
+    g55_saved "55i: Refused claim: a reply whose error member is $_g55_none is still a successful claim and"
+    g55_claim i8 $'x\n'"${G55_REPLY%\}},\"error\":$_g55_none}"$'\n{"ok":true,"error":'"$_g55_none}"
+    g55_saved "55i: Refused claim: the same among other text"
+    g55_claim i9 "{\"errors\":$_g55_none}"
+    g55_lost "55i: Refused claim: an errors member of $_g55_none alone reports no refusal, so it"
+  done
+
+  # --- 55j: an earlier call's response never supplies the id. It has always
+  # supplied the task's identity lines, which is why the warning says to check
+  # TASK_ID. ---
+  G55_SAVED_FILE='{"data":{"id":5151,"identifier":"W9002","title":"old"},"hook":{"name":"before_doing"},"claim_id":888}'
+  g55_claim j1 "" "" "$G55_SAVED_FILE"
+  g55_lost "55j: Stale reply: a response saved by an earlier call is never used for the claim id, so an empty output" "0|TASK_ID='5151' ||yes"
+  g55_claim j2 "${G55_REPLY%\"hook\"*}" "" "$G55_REPLY"
+  g55_lost "55j: Stale reply: a cut-off reply beside a saved whole copy" "0|TASK_ID='4242' ||yes"
+  g55_claim j3 "$G55_LISTING"$'\n'"$G55_REPLY" "" "$G55_SAVED_FILE"
+  g55_saved "55j: Stale reply: this call's own reply beside an earlier saved one"
+  g55_claim j4 "$G55_REPLY" 777
+  g55_lost "55j: Stale reply: a reply that repeats the claim id already stored"
+  g55_claim j5 "$G55_LISTING"$'\n'"$G55_REPLY" 777
+  g55_lost "55j: Stale reply: the same among other text"
+  g55_claim j6 "$G55_REPLY" 7770
+  g55_saved "55j: Stale reply: a claim id that only starts like the stored one is new and"
+
+  # --- 55k: no reply at all ---
+  g55_claim k1 ""
+  g55_lost "55k: No reply: empty output"
+  g55_claim k2 "could not resolve host"
+  g55_lost "55k: No reply: output with no JSON"
+  for _g55_none in 4242 true null '"text"' '{}' '[]' '{"data":[{"id":5}]}'; do
+    g55_claim k3 "$_g55_none"
+    g55_lost "55k: No reply: output that is only $_g55_none"
+    printf '## before_doing\n```bash\ntouch ran\n```\n' > "$G55_D/.stride.md"
+    g55_go
+    assert_eq "55k: No reply: and it neither stops the hook nor skips before_doing" "0|yes|no" \
+      "$G55_RC|$(g49_has "$G55_D/ran")|$(g49_has "$G55_D/.stride/.loop-state.json")"
+  done
+  g55_claim k4 "$(printf '%s' "$G55_REPLY" | jq -c .data)"
+  assert_eq "55k: No reply: the task without its envelope saves the task but no claim id, and warns" \
+    "0|TASK_ID='4242' |.task-W9001.json |yes" "$(g55_state)"
+  for _g55_none in '{}' '{"tool_response":{}}'; do
+    g55_claim k5 ""
+    jq -nc --arg c "$G55_CURL" --argjson r "$_g55_none" '{tool_input:{command:$c}} + $r' > "$G55_DIR/in.json"
+    printf "TASK_ID='1'\nTASK_CLAIM_ID='1'\n" > "$G55_D/.stride-env-cache"; g55_go
+    g55_lost "55k: No reply: an event with no output member [$_g55_none]"
+  done
+
+  # --- 55l: output the host moved to a file ---
+  printf '%s\n%s\n' "$G55_LISTING" "$G55_REPLY" > "$G55_DIR/large mixed.txt"
+  printf '%s' "$G55_REPLY" > "$G55_DIR/large.txt"
+  G55_NAMED="curl -sS -X POST $G49_API/api/tasks/claim -d '{\"identifier\":\"W9001\"}'"
+  G55_WRAP=$'<persisted-output>\nOutput too large (46.2KB). Full output saved to: '
+  g55_claim l1 "$G55_WRAP$G55_DIR/large mixed.txt"$'\n\nPreview (first 2KB):\ntotal 8' "" "$G55_SAVED_FILE" "$G55_NAMED"
+  g55_saved "55l: Saved output: a listing and the reply in the file, and a command that names the task,"
+  g55_claim l2 "$G55_WRAP$G55_DIR/large.txt"$'\n' "" "$G55_SAVED_FILE" "$G55_NAMED"
+  g55_saved "55l: Saved output: the reply alone in the file"
+  g55_claim l3 "Output too large to read at once (46 KB). Saved to: $G55_DIR/large mixed.txt"$'\nPreview:' "" "" "$G55_NAMED"
+  g55_saved "55l: Saved output: a notice in other words"
+  for _g55_f in "large mixed.txt" large.txt; do
+    g55_claim l4 "$G55_WRAP$G55_DIR/$_g55_f"
+    g55_lost "55l: Saved output: [$_g55_f] and a command that names no identifier" "0|TASK_ID='4242' ||yes"
+    g55_claim l5 "$G55_WRAP$G55_DIR/$_g55_f" "" "" "${G55_NAMED/W9001/W48}"
+    g55_lost "55l: Saved output: [$_g55_f] and a command that names another task" "0|TASK_ID='4242' ||yes"
+  done
+  g55_claim l6 "notes"$'\n'"Full output saved to: $G55_DIR/large.txt" "" "" "$G55_NAMED"
+  g55_lost "55l: Saved output: a notice the command printed itself, below other text,"
+  g55_claim l7 "Full output saved to: $G55_DIR/missing.txt" "" "" "$G55_NAMED"
+  g55_lost "55l: Saved output: a notice that names no file"
+
+  # --- 55m: the checks of the reply are unchanged ---
+  for _g55_bad in 0 -3 1.5 '"777"' '"777; rm -rf"' true '[777]' 1234567890123456789 1234567890123456789012; do
+    g55_claim m1 "${G55_REPLY/777/$_g55_bad}"
+    assert_eq "55m: a claim_id of $_g55_bad is not kept: the task is, and it warns" "no|.task-W9001.json |yes" \
+      "$(grep -qE "^TASK_CLAIM_ID='[0-9]{1,18}'\$" "$G55_D/.stride-env-cache" && echo kept || echo no)|$G55_TASKS|$(g55_warned)"
+  done
+  g55_claim m2 "$G55_LISTING"$'\n'"$G55_REPLY" "" "" "${G55_NAMED/W9001/W48}"
+  g55_lost "55m: a reply for a task the command did not name" "0|TASK_ID='4242' ||yes"
+  g55_claim m3 "$G55_REPLY_OLD" "" "" "${G55_NAMED/W9001/W48}"
+  assert_eq "55m: an older server's reply for such a task keeps the line that no task file was written" \
+    "TASK_ID='4242' |||stride-hook: this claim could not prove the response is its own task; no task file written" "$G55_IDS|$G55_TASKS|$G55_OUT|$G55_ERR"
+
+  # --- 55n: the warning is one fixed line, beside the section's own result ---
+  g55_claim n1 "secret_reply_text $G49_TOKEN $G49_API" "" "" "curl -H 'Authorization: Bearer $G49_TOKEN' $G49_API/api/tasks/claim"
+  assert_eq "55n: Warning text: the warning holds no reply text, token or URL" "yes|0" \
+    "$(g55_warned)|$(printf '%s\n%s\n' "$G55_OUT" "$G55_ERR" | grep -cE "secret_reply_text|$G49_TOKEN|http|127\\.0\\.0\\.1")"
+  assert_eq "55n: Warning text: it is one line of valid JSON with no decision" "1|hookSpecificOutput,systemMessage" \
+    "$(printf '%s\n' "$G55_OUT" | wc -l | tr -d ' ')|$(printf '%s' "$G55_OUT" | jq -r 'keys | join(",")')"
+  for _g55_sec in 'true:0:success:' "false:2:failed:stride-hook: $G55_WARNING"; do
+    printf '## before_doing\n```bash\n%s\n```\n' "${_g55_sec%%:*}" > "$G55_D/.stride.md"
+    g55_go
+    _g55_rest=${_g55_sec#*:}
+    assert_eq "55n: a section of '${_g55_sec%%:*}' keeps its result and exit code beside the warning" \
+      "${_g55_rest%%:*}|1|before_doing|$(printf '%s' "$_g55_rest" | cut -d: -f2)|$G55_WARNING|$G55_WARNING|${_g55_rest#*:*:}" \
+      "$G55_RC|$(printf '%s' "$G55_OUT" | jq -rs '"\(length)|\(.[0].hook)|\(.[0].status)|\(.[0].systemMessage)|\(.[0].hookSpecificOutput.additionalContext)"')|$(printf '%s\n' "$G55_ERR" | grep 'could not save a claim id')"
+  done
+  printf '## before_doing\n```bash\ntouch ran\n```\n' > "$G55_D/.stride.md"
+  mkdir -p "$G55_DIR/bin"; printf '#!/bin/sh\nexit 1\n' > "$G55_DIR/bin/mktemp"; chmod +x "$G55_DIR/bin/mktemp"
+  G55_ERR=$(PATH="$G55_DIR/bin:$PATH" CLAUDE_PROJECT_DIR="$G55_D" bash "$HOOK_SCRIPT" post < "$G55_DIR/in.json" 2>&1 > /dev/null)
+  assert_eq "55n: with no temp file to hold the section's result, the warning goes to stderr" "1" \
+    "$(printf '%s\n' "$G55_ERR" | grep -cF "stride-hook: $G55_WARNING")"
+  # The repair it names, done by hand, gives the claim its heartbeats back.
+  g55_claim n2 "$(printf '%s' "$G55_REPLY" | jq -c .data)"
+  printf "TASK_CLAIM_ID='777'\n" >> "$G55_D/.stride-env-cache"
+  rm -f "$G55_D/.stride/.heartbeat-last"; g49_reset
+  g49_run "$G55_D"
+  assert_eq "55n: Warning text: the repair it names brings the heartbeats back" "/api/tasks/4242/activity 777" \
+    "$(g49_wait 1 > /dev/null; g49_last '.path + " " + (.body | fromjson | .claim_id | tostring)')"
+
+  # --- 55o (integration): the id reaches the step event and the heartbeat ---
+  g55_claim o1 "$G55_LISTING"$'\n'"$G55_REPLY"$'\n200'
+  rm -f "$G55_D/.stride/.step-sent.4242.777.claim"; printf "TASK_ID='1'\nTASK_CLAIM_ID='1'\n" > "$G55_D/.stride-env-cache"
+  g49_reset; g55_go
+  assert_eq "55o: a claim whose output has text before and after the reply sends its claim step event" "claim 777" \
+    "$(g49_wait 1 > /dev/null; g49_last '.body | fromjson | .events[0].step + " " + (.claim_id | tostring)')"
+  sleep 0.3; g49_reset; g49_stamp "$G55_D" -61
+  g49_run "$G55_D"
+  assert_eq "55o: and, run through the whole hook, is followed by a heartbeat with the new claim id" "/api/tasks/4242/activity 777" \
+    "$(g49_wait 1 > /dev/null; g49_last '.path + " " + (.body | fromjson | .claim_id | tostring)')"
+
+  # --- 55p: a command that only reads text naming the endpoint is no claim ---
+  # The held claim's id and the completion record both stay.
+  for _g55_cmd in 'grep -rn "/api/tasks/claim" docs' 'cd docs && rg /api/tasks/claim | head -5' \
+      'sed -n 1,5p docs/api/tasks/claim.md; ls' 'grep -rn "curl.*/api/tasks/claim" docs 2>&1 && ls &> f' \
+      $'  cat docs/api/tasks/claim.md\n\nwc -l f' 'Select-String /api/tasks/claim README.md'; do
+    g55_claim p1 "docs/a.md:3: POST /api/tasks/claim" 555 "" "$_g55_cmd"
+    assert_eq "55p: [$_g55_cmd] leaves the held claim alone and prints no warning" \
+      "0|TASK_ID='1' TASK_CLAIM_ID='555' ||no|yes" "$(g55_state)|$(g49_has "$G55_D/.stride/.loop-state.json")"
+  done
+  _g55_u=https://x.invalid/api/tasks/claim
+  for _g55_cmd in "echo hi; curl $_g55_u" "python3 claim.py $_g55_u" "grep x f; wget -qO- $_g55_u" "cat c.json | http POST $_g55_u" \
+      "cat f & wget -qO- $_g55_u" $'ls\n'"wget -qO- $_g55_u" "cat \"\$(wget -qO- $_g55_u)\"" "cat <(wget -qO- $_g55_u)" "cat \`wget -qO- $_g55_u\`" \
+      "{ wget -qO- $_g55_u; }" "echo {wget,$_g55_u}" "cat a\\>& wget -qO- $_g55_u" "grepx $_g55_u" "grep $(printf 'a%.0s' $(seq 1 5000)) $_g55_u"; do
+    g55_claim p2 "$G55_REPLY" "" "" "$_g55_cmd"
+    g55_saved "55p: [${_g55_cmd:0:60}] is still a claim and"
+  done
+
+  # --- 55q: the finder is stride's, both halves warn alike, the docs say it ---
+  G55_REF="$SCRIPT_DIR/../../stride/hooks/stride-hook.sh"
+  if [ -f "$G55_REF" ] && grep -q '^claim_json_objects() {' "$G55_REF"; then
+    for _g55_fn in claim_json_objects classify_claim_output; do
+      _g55_a=$(awk -v f="$_g55_fn() {" '$0 == f {on=1} on {print} on && /^}$/ {exit}' "$HOOK_SCRIPT")
+      _g55_b=$(awk -v f="$_g55_fn() {" '$0 == f {on=1} on {print} on && /^}$/ {exit}' "$G55_REF")
+      assert_eq "55q: $_g55_fn is stride's, byte for byte" "same" \
+        "$([ -n "$_g55_a" ] && [ "$_g55_a" = "$_g55_b" ] && echo same || echo differs)"
+    done
+  else
+    echo "  SKIP: 55q: ../stride/hooks/stride-hook.sh is not beside this checkout"
+  fi
+  if command -v pwsh > /dev/null 2>&1; then
+    g55_claim q1 "secret_reply_text" "" "" "" "$SCRIPT_DIR/stride-hook.ps1"
+    g55_lost "55q: the PowerShell half, for output with no reply, prints the same bytes: it"
+    g55_claim q2 "$G55_LISTING"$'\n'"$G55_REPLY" "" "" "" "$SCRIPT_DIR/stride-hook.ps1"
+    g55_saved "55q: the PowerShell half, for a listing before the reply,"
+    assert_eq "55q: with the bash half's env cache" "$G55_CLEAN_CACHE" "$(tr -d '\r' < "$G55_D/.stride-env-cache")"
+  else
+    echo "  SKIP: 55q: pwsh missing -- the cross-script comparison needs it"
+  fi
+  assert_contains "55q: stride-claiming-tasks says the claim command prints nothing but the reply" \
+    "**The claim command prints nothing but the reply.**" "$(cat "$SCRIPT_DIR/../skills/stride-claiming-tasks/SKILL.md")"
+  assert_contains "55q: the README names the warning" "could not save a claim id" "$(cat "$SCRIPT_DIR/../README.md")"
+  assert_contains "55q: so does SECURITY.md" "could not save a claim id" "$(cat "$SCRIPT_DIR/../SECURITY.md")"
+
+  kill "$G55_SRV_PID" 2>/dev/null || :
+  wait "$G55_SRV_PID" 2>/dev/null || :
 fi
 
 # ============================================================

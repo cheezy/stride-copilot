@@ -400,15 +400,22 @@ curl -X POST "$STRIDE_API_URL/api/tasks/claim" \
   | tee "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"
 ```
 
-The capture is best-effort — on a shell without `tee`, use
-`--output "$CLAUDE_PROJECT_DIR/.stride/.last-api-response.json"` (the response
-goes to the file only, not stdout, so `cat` the file if you need to read the
-claim response for the task details), or skip capture entirely.
-**The target has to be that canonical file (W2182):** the `preToolUse` guard
-permits `--output` there because this plugin reads it, and refuses any other
-target, an append onto it, or a pipe into a transformer (the claim path
-still falls back to parsing the stdout, and after_goal detection on later
-completions is guaranteed by the D119 fresh call regardless).
+**The claim command prints nothing but the reply.** No `ls`, `cat`, `echo` or
+`curl -w` in it: run them as separate commands. The hook reads the claim id
+from this command's output. It can usually pick the reply out of other text,
+but not from a cut-off reply or two different ones, and then the claim gets no
+heartbeats and no step events and can expire while you work. If the hook warns
+that it could not save a claim id, do what the warning says at once.
+
+The capture is best-effort — on a shell without `tee`, skip it and let the reply
+go to stdout alone (after_goal detection on later completions is guaranteed by
+the D119 fresh call regardless). **Never use `--output` for a claim:** the
+`preToolUse` guard permits it to that canonical file (W2182), but the hook reads
+the claim id only from what this command prints, so the claim would lose it.
+When the guard refuses a claim curl and offers `--output` in its message, that
+advice is for completions: send the claim again with the reply on stdout. The
+guard refuses any other `--output` target, an append onto that file, and a pipe
+into a transformer.
 
 ## Red Flags - STOP
 
