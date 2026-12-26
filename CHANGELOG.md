@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.57.0] - 2026-12-26
+
+**To update from 2.56.1:** run `copilot plugin update stride-copilot`, then start a new Copilot CLI session.
+
 ### Added
 
 - **The waiting signal** (W3390, a port of stride W3378). While a task is claimed, the hooks tell Stride when Copilot CLI stops to ask you something and when it goes on, so the agent's card on `/agents` shows **Waiting for you**. New entries in `hooks/hooks.json` on `Notification`, and on `PreToolUse` for `ask_user`, start a wait; new entries on `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SubagentStop`, `UserPromptSubmit` and `SessionEnd` end it. They print nothing and exit 0, so Copilot's own prompt and your answer are unchanged.
