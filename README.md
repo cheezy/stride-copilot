@@ -363,6 +363,27 @@ Every request is `POST /api/tasks/<id>/activity` with the heartbeat's headers, h
 - **Opting out.** `STRIDE_LIVE_REPORTING=0` (or `false`, `off`, `no`), or a `live_reporting: off` line in `.stride.md`, turns all of it off.
 - **Both twins.** `hooks/stride-hook.ps1` sends the same bytes; the background posts run in a `step-send` child process.
 
+### The waiting signal
+
+While you hold a claim, the hooks tell Stride when Copilot stops to ask you something and when it goes on, so the agent's card on `/agents` shows **Waiting for you** (W3390, a port of stride W3378).
+
+- **When it starts.** When Copilot shows a permission prompt or a dialog that asks you something (the `Notification` hook, for `permission_prompt` and `elicitation_dialog`), and before it asks a question with its `ask_user` tool (`PreToolUse`). A permission prompt is reported as the kind `permission`, the other two as `question`. The report goes out a second later, so a question you answer, or a turn that ends, within that second is not shown. One question seen by both hooks is one wait.
+- **When it ends.** When the agent that asked goes on: at its next tool call, whatever you answered, at the result of `ask_user`, or when its turn ends (`Stop`, or `SubagentStop` for a subagent). Your next prompt and the end of the session end every wait. With several prompts open the wait ends once, when the last is over. A heartbeat or another agent's tool call never ends it.
+- **What is sent.** `POST /api/tasks/<id>/activity` with the step events' headers, token handling, hosts and body, and one of these events: `{"step":"user_wait","state":"started","kind":"permission"}`, the same with `"kind":"question"`, or `{"step":"user_wait","state":"finished"}`. Never the prompt, the command, the tool's name or your answer.
+- **Never in the way.** The hooks print nothing and always exit 0, so Copilot shows its own prompt and your answer stands. The post runs in the background with a 2-second limit. In bash the signal needs `jq`.
+- **An older server.** One that does not know the signal answers `404` or `422`. The hooks then send no more waiting signals for that claim, and the heartbeats go on.
+- **Opting out.** The heartbeat's opt-outs turn it off too: `STRIDE_LIVE_REPORTING` set to `0`, `false`, `off` or `no`, or a `live_reporting: off` line in `.stride.md` outside a code fence.
+- **Which Copilot.** The Copilot CLI only: `Notification` exists since v1.0.18 and never runs in the cloud agent. Before v1.0.26 it could also run for a permission request that nobody was asked about.
+- **Both twins.** `hooks/stride-hook.ps1` sends the same bytes; the posts run in a `user-wait-sync` child process.
+
+What it cannot promise. All of this was read in GitHub's hooks reference and changelog, not seen in a running session; [docs/HOOK_RESEARCH.md](docs/HOOK_RESEARCH.md) (W3390) has the details:
+
+- **A little long.** After a yes the wait lasts until the agent's next tool call or the end of its turn, so a long approved command still shows as waiting: Copilot has no event for the answer. A tool call within the first 1 to 2 seconds does not end it either, since it may belong to the same message as the prompt; after a very quick yes the wait lasts until the event after that.
+- **A turn you stop at a prompt** has no event of its own. The wait then lasts until your next prompt, the end of the session, the completion of the task or the next claim.
+- **A subagent's prompt may count as the main agent's.** GitHub does not say whether a notification names the subagent that asked. If it does not, the subagent going on does not end the wait: it lasts until the main agent goes on, which can be the rest of the subagent's run, or ends early when the main agent works on beside a background subagent.
+- **Not seen at all:** a question written as plain text.
+- **Two sessions in one project directory** share `.stride/`, so one session going on can end the other's wait.
+
 ### Troubleshooting
 
 - **Hooks not firing**: Verify the plugin is installed (`copilot plugin list`) and `hooks.json` is referenced in `plugin.json`

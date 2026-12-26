@@ -240,6 +240,11 @@ tool-scoped); its command resolves to `stride-stop-gate.sh`, which exists and is
 executable; the `.ps1` is not separately registered; and the pre-existing
 `PreToolUse` / `PostToolUse` entries still parse. Asserted by test 22n.
 
+> **CORRECTION (2026-12-26, W3390).** `Stop` now has two entries. The first is
+> still the gate, as described here; the second runs the waiting signal's
+> `user-wait-end Stop`, with a 5-second timeout, prints nothing and never holds
+> the turn. Test 22n asserts both.
+
 **Verified (documentary).** `Stop` is a documented event alias, and the
 `decision`/`reason` contract, the exit-2 semantics, the 8-block cap and
 `stop_hook_active` are all quoted above from the live reference.
@@ -468,3 +473,132 @@ test board and no real credentials:
    add a task, and confirm the agent claims it without user input; then
    complete a `needs_review` task, approve it on the board, and confirm the loop
    carries on.
+
+# Addendum (W3390): when Copilot CLI waits for the user — read, not measured
+
+stride W3378 reports `user_wait` while the agent waits for the user: a start
+when a prompt opens and an end when the asking agent goes on. Claude Code gives
+stride a hook for each. This addendum records which Copilot CLI hooks can stand
+in for them, what this port does with them, and what it cannot see.
+
+## CLI version: unmeasured
+
+`copilot` was not installed on the machine this was written on, so there is no
+version to report and nothing below was seen in a running session. Everything is
+from two published sources, both read on 2026-12-26:
+
+- [GitHub Copilot hooks reference](https://docs.github.com/en/copilot/reference/hooks-reference)
+  ("the reference" below).
+- [The Copilot CLI changelog](https://github.com/github/copilot-cli/blob/main/changelog.md)
+  ("the changelog"), whose newest release was 1.0.129. Numbers in parentheses
+  below are its releases.
+
+## The three open questions
+
+1. **Does a request that is approved by a rule also send a notification?** No,
+   since 1.0.26: the changelog says the permission prompt notification runs only
+   when a prompt is shown to the user, and 1.0.111 says the same of requests that
+   Assisted Permissions approves. Before 1.0.26 a wait could be reported that
+   nobody had to answer.
+2. **Do the tool hooks run for `ask_user`?** Yes by the reference, which lists
+   `ask_user` among the tool names a hook can match. A PascalCase `PreToolUse`
+   hook is told the Claude name `AskUserQuestion` (1.0.62), a camelCase
+   `preToolUse` hook `ask_user`, so the script and the matcher accept both.
+3. **What runs after a no?** Neither source says. `postToolUse` runs only after
+   a tool that succeeded (1.0.15). `postToolUseFailure` runs when a tool
+   completes with a failure, and whether a refused call counts as one is not
+   stated. What is certain is what comes next: the agent goes on, so its next
+   tool call runs `PreToolUse`, or its turn ends and runs `Stop`. This port
+   relies on those two and not on an event for the refusal. Esc at a permission
+   prompt stops the turn instead (1.0.115), and no hook event is documented for
+   a stopped turn.
+
+## Decisions
+
+### What starts a wait
+
+| Hook | Condition | Kind |
+|---|---|---|
+| `Notification` | `notification_type` is `permission_prompt` | `permission` |
+| `Notification` | `notification_type` is `elicitation_dialog` | `question` |
+| `PreToolUse` | the tool is `ask_user` / `AskUserQuestion` | `question` |
+
+`permissionRequest` is not used. It runs before the rules decide, so it also
+runs for requests nobody is asked about, and exit 2 there denies the request.
+`Notification` is asynchronous and cannot hold the session up.
+
+The other notification types (`agent_idle`, `agent_completed`,
+`shell_completed`, `shell_detached_completed`) start nothing, and the script
+checks the type itself, in case a host ignores the matcher. A question that both
+hooks report writes the same record, so it is one start.
+
+### What ends a wait
+
+| Hook | Whose wait it ends |
+|---|---|
+| `PreToolUse` of any tool but `ask_user` | the calling agent's, once it has been open for 1 to 2 seconds |
+| `PostToolUse`, `PostToolUseFailure` of `ask_user` | the calling agent's, when it is a question |
+| `Stop` | the main agent's |
+| `SubagentStop` | that subagent's |
+| `UserPromptSubmit` | every agent's |
+| `SessionEnd` | every agent's |
+
+- **The 1 to 2 seconds.** The scripts compare whole seconds and leave a record
+  alone while the difference is below 2. Copilot runs the `PreToolUse` hooks of
+  one message's tool calls together, so the hook of a call beside the one that
+  needs permission may finish just after the prompt was reported. It must not
+  end that prompt.
+- **Another tool's result ends nothing.** A call that needed no permission can
+  finish while the prompt of a call beside it is still open.
+- **An agent is told from another by its agent id.** The reference says hooks
+  that fire inside a subagent carry `agent_id` (or `agentId`), and the main
+  agent's carry none.
+- **`UserPromptSubmit` clears every agent** because the built-in general-purpose
+  agent runs no `SubagentStop`: refused at its last call, it would otherwise
+  leave its wait open.
+
+**The event name is an argument** of each command in `hooks/hooks.json`, not a
+field read from the input, because a camelCase input names no event. The three
+fields that are read are accepted as `notification_type`, `tool_name` and
+`agent_id` and as `notificationType`, `toolName` and `agentId`.
+
+### What stays undetected
+
+- **The answer itself.** After a yes the wait lasts until the agent's next tool
+  call or the end of its turn, so a command that runs for ten minutes shows as
+  ten minutes of waiting.
+- **A yes given at once.** When the agent's next tool call comes within the first
+  1 to 2 seconds of the prompt, the start is still reported and the wait lasts
+  until the event after it.
+- **A turn stopped with Esc at the prompt.** No event is documented. The wait
+  lasts until the user's next prompt, the end of the session, the completion or
+  the next claim.
+- **Whose prompt a notification is about.** The reference lists no agent id
+  among the notification's own fields, and does not say whether the subagent
+  fields are added. Without one, a subagent's prompt counts as the main agent's:
+  the subagent's own next call does not end it, and a main agent that works on
+  beside a background subagent ends it early.
+- **Two prompts of one agent at once.** One record per agent is kept, so the
+  agent's next tool call ends both.
+- **A late notification.** One that arrives after the answer opens a wait that
+  lasts until the agent's next event.
+- **An `ask_user` call that nobody answers.** Autopilot answers it by itself
+  (1.0.64). The wait is not reported when the result comes within a second, and
+  otherwise lasts until it comes.
+- **A question written as plain text**, and anything in the cloud agent, which
+  has no `Notification` hook.
+
+**Re-measure** when a Copilot CLI can be run, in a throwaway project with a test
+board and no real credentials. Record `copilot --version`, then:
+
+1. Register a hook on each event above that writes only its event name, the
+   notification type, the tool name and whether an agent id is present, with a
+   timestamp, to a local file. Never the whole input.
+2. Ask for a command that needs permission and say yes, then no, then press Esc.
+   Note which events follow each, and how long after the prompt.
+3. Allow a command by a rule and confirm no `permission_prompt` arrives.
+4. Have the agent call `ask_user`, and note whether `elicitation_dialog` arrives
+   as well and which tool name the hooks are told.
+5. Have a subagent ask for permission, and note whether the notification names
+   it.
+6. Claim a test task, repeat step 2, and watch the agent's card on `/agents`.

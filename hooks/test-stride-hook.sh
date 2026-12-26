@@ -5347,8 +5347,11 @@ G22NAIVE
     "$(jq -e . "$G22_HOOKS" > /dev/null 2>&1 && echo ok || echo no)"
   assert_eq "22n: a Stop entry is registered" "true" \
     "$(jq -r '.hooks | has("Stop")' "$G22_HOOKS" 2>/dev/null)"
-  assert_eq "22n: exactly one Stop entry, with exactly one command" "1 1" \
-    "$(jq -r '(.hooks.Stop | length)' "$G22_HOOKS" 2>/dev/null) $(jq -r '(.hooks.Stop[0].hooks | length)' "$G22_HOOKS" 2>/dev/null)"
+  # (W3390) The second entry is the waiting signal's, which never holds the turn.
+  assert_eq "22n: two Stop entries, the gate's first, with exactly one command each" "2 1 1" \
+    "$(jq -r '"\(.hooks.Stop | length) \(.hooks.Stop[0].hooks | length) \(.hooks.Stop[1].hooks | length)"' "$G22_HOOKS" 2>/dev/null)"
+  assert_eq "22n: the gate is registered once, and the second entry only ends a wait" "1 stride-hook.sh user-wait-end Stop" \
+    "$(jq -r '"\([.hooks[][].hooks[].command | select(test("stride-stop-gate"))] | length) \(.hooks.Stop[1].hooks[0].command | sub("^.*/"; ""))"' "$G22_HOOKS" 2>/dev/null)"
   assert_eq "22n: the Stop entry carries no matcher (Stop is not tool-scoped)" "false" \
     "$(jq -r '.hooks.Stop[0] | has("matcher")' "$G22_HOOKS" 2>/dev/null)"
   assert_eq "22n: it resolves to the stop gate via the port's path convention" "true" \
@@ -5357,8 +5360,8 @@ G22NAIVE
   # the gate and double-spend its budget.
   assert_eq "22n: agentStop is not ALSO registered" "false" \
     "$(jq -r '.hooks | has("agentStop")' "$G22_HOOKS" 2>/dev/null)"
-  assert_eq "22n: SubagentStop is not registered" "false" \
-    "$(jq -r '.hooks | has("SubagentStop")' "$G22_HOOKS" 2>/dev/null)"
+  assert_eq "22n: the gate does not run on SubagentStop" "0" \
+    "$(jq -r '[.hooks.SubagentStop[]?.hooks[].command | select(test("stride-stop-gate"))] | length' "$G22_HOOKS" 2>/dev/null)"
   # The .ps1 is NOT registered — the .sh execs it on native Windows, and
   # registering both would double-fire.
   assert_eq "22n: the ps1 twin is not separately registered" "0" \
@@ -13227,6 +13230,465 @@ else
 
   kill "$G55_SRV_PID" 2>/dev/null || :
   wait "$G55_SRV_PID" 2>/dev/null || :
+fi
+
+# ============================================================
+# Test Group 56: W3390 -- the waiting signal
+# (a port of stride W3378)
+# ============================================================
+# `user-wait <event>` and `user-wait-end <event>` against Group 49's stand-in
+# API, with inputs written from GitHub's hooks reference. Copilot CLI was not
+# installed, so no case shows that it sends these events, and an agent id in a
+# notification is an assumption; docs/HOOK_RESEARCH.md says so.
+echo ""
+echo "=== Test Group 56: W3390 waiting for the user ==="
+
+unset CLAUDE_SESSION_ID
+G56_DIR="$TMPDIR_TEST/w3390"
+mkdir -p "$G56_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G49_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 56: python3, curl, jq or Group 49's stand-in server missing"
+else
+  G49_SRV="$G56_DIR/srv"
+  G49_LOG="$G56_DIR/requests.log"
+  mkdir -p "$G49_SRV/api/tasks/4242"
+  python3 "$G49_DIR/srv.py" "$G49_SRV" "$G56_DIR/port" "$G49_LOG" > /dev/null 2>&1 &
+  G56_SRV_PID=$!
+  for _g56_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G56_DIR/port" ] && break
+    sleep 0.25
+  done
+  G49_API="http://127.0.0.1:$(cat "$G56_DIR/port" 2>/dev/null)"
+  G49_ACT="$G49_SRV/api/tasks/4242/activity"
+  G56_ENV=""
+  G56_ROOT="$SCRIPT_DIR/.."
+  G56_HOOKS="$SCRIPT_DIR/hooks.json"
+
+  g56_proj() { g49_proj "56-$1"; }
+  # g56_in <event> [agent] [tool] [notification type] [extra JSON] -- a hook
+  # input; every field but those three is a sentinel never to be stored or sent.
+  g56_in() {
+    local _x="${5:-}"
+    [ -n "$_x" ] || _x='{}'
+    jq -nc --arg e "$1" --arg a "${2:-}" --arg t "${3:-}" --arg n "${4:-}" --argjson x "$_x" --arg tok "$G49_TOKEN" '
+      {session_id: "G56SESSIONSENTINEL", timestamp: "2026-12-26T10:00:00Z", cwd: "/G56CWDSENTINEL", hook_event_name: $e,
+       message: "G56MESSAGESENTINEL", title: "G56TITLESENTINEL", prompt: "G56PROMPTSENTINEL",
+       tool_input: {command: ("G56COMMANDSENTINEL Bearer " + $tok), question: "G56QUESTIONSENTINEL"}}
+      + (if $t == "" then {} else {tool_name: $t} end)
+      + (if $n == "" then {} else {notification_type: $n} end)
+      + (if $a == "" then {} else {agent_id: $a, agent_type: "G56TYPESENTINEL"} end) + $x'
+  }
+  # g56_raw <project> <phase> <event> <stdin text> [script] -> G56_RC, G56_OUT (both streams), G56_MS
+  g56_raw() {
+    local _t0
+    _t0=$(g49_now_ms)
+    # shellcheck disable=SC2086
+    G56_OUT=$(printf '%s' "$4" | env $G56_ENV CLAUDE_PROJECT_DIR="$1" bash "${5:-$HOOK_SCRIPT}" "$2" "$3" 2>&1)
+    G56_RC=$?
+    G56_MS=$(( $(g49_now_ms) - _t0 ))
+  }
+  # Copilot shows a permission prompt / the agent calls ask_user / the host opens
+  # an elicitation dialog / the agent's next tool call.
+  g56_ask() { g56_raw "$1" user-wait Notification "$(g56_in Notification "${2:-}" "" permission_prompt)" "${3:-}"; }
+  g56_question() { g56_raw "$1" user-wait PreToolUse "$(g56_in PreToolUse "${2:-}" "${3:-AskUserQuestion}")"; }
+  g56_dialog() { g56_raw "$1" user-wait Notification "$(g56_in Notification "${2:-}" "" elicitation_dialog)"; }
+  g56_next() { g56_raw "$1" user-wait-end PreToolUse "$(g56_in PreToolUse "${2:-}" "${4:-Bash}")" "${3:-}"; }
+  # g56_end <project> <event> [agent] [tool] [script]
+  g56_end() { g56_raw "$1" user-wait-end "$2" "$(g56_in "$2" "${3:-}" "${4:-}")" "${5:-}"; }
+  # g56_post <project> <claim|4242/complete> <method> <reply> -- the Bash post phase.
+  g56_post() {
+    jq -nc --arg c "curl -sS -X $3 $G49_API/api/tasks/$2 -d @p.json | tee r.json" --arg r "$4" \
+      '{session_id: "s56", tool_name: "Bash", tool_input: {command: $c}, tool_response: {stdout: $r}}' \
+      | CLAUDE_PROJECT_DIR="$1" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  }
+  g56_claim() { g56_post "$1" claim POST '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{}},"claim_id":'"$2"'}'; }
+  # The user_wait reports received so far, as "started:permission finished".
+  g56_seen() {
+    jq -r '.body | fromjson | .events[] | select(.step == "user_wait") | .state + (if .kind then ":" + .kind else "" end)' "$G49_LOG" 2>/dev/null \
+      | tr '\n' ' ' | sed 's/ $//'
+  }
+  # g56_settle <n> -- wait for n requests, then long enough for a wrong one, and
+  # for a record to be old enough that the agent's next tool call ends it.
+  g56_settle() { g49_wait "$1" > /dev/null; sleep 1.5; g56_seen; }
+  # The plugin's own records, without the pair and the PowerShell child's output files.
+  g56_files() { (cd "$1/.stride" && ls -a | grep '^\.user-wait' | grep -v '^\.user-wait-child\.' | sed 's/\.4242\.777//' || :) | tr '\n' ' ' | sed 's/ $//'; }
+  g56_silent() { printf '%s|%s' "$G56_RC" "$G56_OUT"; }
+
+  # --- 56a: the registration ---
+  assert_eq "56a: the waiting hooks run for these events, each named in its command" \
+    "Notification=user-wait Notification|PostToolUse=user-wait-end PostToolUse|PostToolUseFailure=user-wait-end PostToolUseFailure|PreToolUse=user-wait PreToolUse|PreToolUse=user-wait-end PreToolUse|SessionEnd=user-wait-end SessionEnd|Stop=user-wait-end Stop|SubagentStop=user-wait-end SubagentStop|UserPromptSubmit=user-wait-end UserPromptSubmit" \
+    "$(jq -r '[.hooks | to_entries[] | .key as $e | .value[].hooks[] | select(.command | test("user-wait")) | $e + "=" + (.command | sub("^.*/hooks/stride-hook\\.sh "; ""))] | sort | join("|")' "$G56_HOOKS")"
+  assert_eq "56a: these four entries have a matcher" \
+    "Notification permission_prompt|elicitation_dialog;PostToolUse ask_user|AskUserQuestion;PostToolUseFailure ask_user|AskUserQuestion;PreToolUse ask_user|AskUserQuestion" \
+    "$(jq -r '[.hooks | to_entries[] | .key as $e | .value[] | select([.hooks[].command | test("user-wait")] | any) | select(has("matcher")) | $e + " " + .matcher] | sort | join(";")' "$G56_HOOKS")"
+  assert_eq "56a: every one is a 5-second command of the plugin's own script" "true" \
+    "$(jq -r '[.hooks[][].hooks[] | select(.command | test("user-wait")) | .type == "command" and .timeout == 5 and (.command | startswith("${CLAUDE_PLUGIN_ROOT}/hooks/stride-hook.sh "))] | all' "$G56_HOOKS")"
+  assert_eq "56a: permissionRequest, which also runs for requests a rule settles, is not registered" "false" \
+    "$(jq -r '.hooks | has("PermissionRequest") or has("permissionRequest")' "$G56_HOOKS")"
+
+  # Any other exit would deny the tool call, so on native Windows the two phases
+  # must leave before the first exit 2 of the delegation block. It cannot run here.
+  assert_eq "56a: the Windows delegation answers the waiting phases before its first exit 2" "yes" \
+    "$(awk '/^if \[ "\$_delegate_to_ps1" = "true" \]; then/ { d = 1 } d && /user-wait \| user-wait-end\)/ && !w { w = NR } d && /^ *exit 2/ && !e { e = NR } END { print (w && e && w < e) ? "yes" : "no" }' "$HOOK_SCRIPT")"
+  assert_eq "56a: and hands on the event, silently, with exit 0" \
+    'powershell.exe -ExecutionPolicy Bypass -File "$PS1_SCRIPT" "$PHASE" "${2:-}" > /dev/null 2>&1|exit 0' \
+    "$(sed -n '/^    user-wait | user-wait-end)$/,/;;/p' "$HOOK_SCRIPT" | sed -n 's/^ *&& \(powershell\.exe\)/\1/p; s/^ *\(exit [0-9]*\)$/\1/p' | tr '\n' '|' | sed 's/|$//')"
+
+  # --- 56b (matrix row 0): a prompt and its answer ---
+  g49_reset; G56_D=$(g56_proj b1); g56_ask "$G56_D"
+  assert_eq "56b: the notification hook prints nothing and exits 0" "0|" "$(g56_silent)"
+  assert_eq "56b: a permission prompt reports one start of the kind permission" "started:permission" "$(g56_settle 1)"
+  g56_next "$G56_D"
+  assert_eq "56b: the hook of the next tool call prints nothing and exits 0" "0|" "$(g56_silent)"
+  g56_settle 2 > /dev/null
+  assert_eq "56b: no record of the wait is left" "" "$(g56_files "$G56_D")"
+  g56_next "$G56_D"; g56_end "$G56_D" Stop
+  assert_eq "56b: going on after the answer reports the end once" "started:permission finished" "$(g56_settle 2)"
+  g49_reset; G56_D=$(g56_proj b2); g56_question "$G56_D"
+  assert_eq "56b: the question hook prints nothing and exits 0" "0|" "$(g56_silent)"
+  assert_eq "56b: a question reports one start of the kind question" "started:question" "$(g56_settle 1)"
+  g56_end "$G56_D" PostToolUse "" AskUserQuestion
+  assert_eq "56b: the answer to a question reports the end once" "started:question finished|" "$(g56_settle 2)|$(g56_files "$G56_D")"
+  g49_reset; G56_D=$(g56_proj b3); g56_dialog "$G56_D"
+  assert_eq "56b: an elicitation dialog alone reports a start of the kind question" "started:question" "$(g56_settle 1)"
+  g56_next "$G56_D"
+  assert_eq "56b: and the agent's next tool call reports its end" "started:question finished" "$(g56_settle 2)"
+
+  # --- 56c (matrix row 1): several prompts ---
+  g49_reset; G56_D=$(g56_proj c1); g56_ask "$G56_D"; g56_ask "$G56_D" helper1; g56_settle 1 > /dev/null
+  g56_next "$G56_D"
+  assert_eq "56c: answering the first of two prompts reports no end" "started:permission" "$(g56_settle 1)"
+  g56_next "$G56_D" helper1
+  assert_eq "56c: two open prompts report one end, after the last is answered" "started:permission finished" "$(g56_settle 2)"
+  g49_reset; G56_D=$(g56_proj c2); _g56_pids=""
+  for _g56_a in "" h1; do ( g56_ask "$G56_D" "$_g56_a" ) & _g56_pids="$_g56_pids $!"; done
+  # shellcheck disable=SC2086
+  wait $_g56_pids
+  assert_eq "56c: two prompts at the same moment report one start" "started:permission" "$(g56_settle 1)"
+  echo 1 > "$G49_ACT.sleep"
+  _g56_pids=""
+  for _g56_a in "" h1; do ( g56_next "$G56_D" "$_g56_a" ) & _g56_pids="$_g56_pids $!"; done
+  # shellcheck disable=SC2086
+  wait $_g56_pids; sleep 0.2
+  # A further event while the end is on its way must not send a second one.
+  g56_next "$G56_D"
+  assert_eq "56c: two answers at the same moment report one end" "started:permission finished" "$(g56_settle 3)"
+  g49_reset; G56_D=$(g56_proj c3)
+  g56_ask "$G56_D" h1; g56_settle 1 > /dev/null; g56_question "$G56_D"; g56_settle 2 > /dev/null
+  g56_next "$G56_D" h1; g56_settle 2 > /dev/null; g56_end "$G56_D" PostToolUse "" ask_user
+  assert_eq "56c: a question during a permission wait reports the new kind, and one end" \
+    "started:permission started:question finished" "$(g56_settle 3)"
+
+  # --- 56d (matrix row 2): ends without an answer ---
+  # g56_ends <label> <ask|question> <event> [agent] [tool] -- that wait, ended by that event.
+  g56_ends() {
+    local _k=permission
+    [ "$2" = ask ] || _k=question
+    g49_reset; G56_D=$(g56_proj d); "g56_$2" "$G56_D" "${4:-}"; g56_settle 1 > /dev/null; g56_end "$G56_D" "$3" "${4:-}" "${5:-}"
+    assert_eq "$1" "0||started:$_k finished|" "$(g56_silent)|$(g56_settle 2)|$(g56_files "$G56_D")"
+  }
+  g56_ends "56d: a refused prompt is ended by the next event of the same agent" ask PreToolUse "" create
+  g56_ends "56d: a refused prompt of a helper is ended by the helper's next tool call" ask PreToolUse h1 Bash
+  g56_ends "56d: a helper that stops ends its own wait" ask SubagentStop h1
+  g56_ends "56d: a dismissed question is ended by the next event of the same agent" question PreToolUse "" Bash
+  g56_ends "56d: a question that failed ends" question PostToolUseFailure "" ask_user
+  g56_ends "56d: a dismissed question is ended by the user's next prompt" question UserPromptSubmit
+  g56_ends "56d: the end of the turn ends a wait that is still open" ask Stop
+  for _g56_e in UserPromptSubmit SessionEnd; do
+    g49_reset; G56_D=$(g56_proj d2); g56_ask "$G56_D"; g56_ask "$G56_D" h1; g56_settle 1 > /dev/null; g56_end "$G56_D" "$_g56_e"
+    assert_eq "56d: $_g56_e of the main agent ends every wait" "started:permission finished|" "$(g56_settle 2)|$(g56_files "$G56_D")"
+  done
+  g49_reset; G56_D=$(g56_proj d3); g56_ask "$G56_D"; g56_end "$G56_D" Stop
+  assert_eq "56d: a prompt settled within the second is not reported" "" "$(g56_settle 0)"
+
+  # --- 56e (matrix row 3): work that is not the waiting agent going on ---
+  g49_reset; G56_D=$(g56_proj e1); g49_stamp "$G56_D" 0; g56_ask "$G56_D"; g56_settle 1 > /dev/null
+  g56_next "$G56_D" h1; g56_end "$G56_D" PostToolUse h1 ask_user; g56_end "$G56_D" Stop h1; g56_end "$G56_D" SubagentStop h1
+  g56_end "$G56_D" SubagentStop; g56_end "$G56_D" UserPromptSubmit h1
+  assert_eq "56e: a helper's tool call does not end the main agent's wait" "started:permission" "$(g56_settle 1)"
+  g49_run "$G56_D" heartbeat; g49_run "$G56_D" heartbeat-post
+  g56_end "$G56_D" PostToolUse "" Bash; g56_end "$G56_D" PostToolUseFailure "" Bash; g56_end "$G56_D" PostToolUse "" ask_user
+  g56_raw "$G56_D" user-wait-end Notification "$(g56_in Notification "" "" agent_idle)"; g56_raw "$G56_D" user-wait-end "" "$(g56_in Stop)"
+  assert_eq "56e: nor do a heartbeat, another tool's result and an event that ends nothing" "started:permission" "$(g56_settle 1)"
+  g56_next "$G56_D"
+  assert_eq "56e: the waiting agent's own next tool call does" "started:permission finished" "$(g56_settle 2)"
+  # The PreToolUse hook of a call beside the prompt's own may finish after it.
+  g49_reset; G56_D=$(g56_proj e2); g56_ask "$G56_D"; g56_next "$G56_D"
+  assert_eq "56e: a tool call of the same message does not end the prompt opened beside it" "started:permission" "$(g56_settle 1)"
+  g49_reset; G56_D=$(g56_proj e3); g56_ask "$G56_D" h1; g56_settle 1 > /dev/null; g56_ask "$G56_D"; g56_next "$G56_D"; g56_settle 1 > /dev/null
+  g56_next "$G56_D" h1
+  assert_eq "56e: nor while another agent's wait is already reported" "started:permission|.user-wait-on .user-wait.main" \
+    "$(g56_settle 1)|$(g56_files "$G56_D")"
+  for _g56_x in 'permission' $'permission\nx' $'permission\n9999999999999' $'permission\n99999999999' $'permission\n0899999999'; do
+    g49_reset; G56_D=$(g56_proj e4); printf '%s\n' "$_g56_x" > "$G56_D/.stride/.user-wait.4242.777.main"
+    printf 'permission\n' > "$G56_D/.stride/.user-wait-on.4242.777"; g56_next "$G56_D"
+    assert_eq "56e: a record with no usable time counts as old [${_g56_x//$'\n'/ }]" "0||finished|" "$(g56_silent)|$(g56_settle 1)|$(g56_files "$G56_D")"
+  done
+
+  # --- 56f (matrix rows 4 and 5): what starts no wait, and one start of two hooks ---
+  g49_reset; G56_D=$(g56_proj f1)
+  for _g56_t in agent_idle agent_completed shell_completed shell_detached_completed permission_prompt2 Permission_Prompt; do
+    g56_raw "$G56_D" user-wait Notification "$(g56_in Notification "" "" "$_g56_t")"
+  done
+  assert_eq "56f: a notification of another type starts no wait" "|" "$(g56_settle 0)|$(g56_files "$G56_D")"
+  g56_raw "$G56_D" user-wait PreToolUse "$(g56_in PreToolUse "" Bash)"; g56_next "$G56_D"; g56_end "$G56_D" PostToolUse "" Bash
+  assert_eq "56f: a request approved by a rule starts no wait" "|" "$(g56_settle 0)|$(g56_files "$G56_D")"
+  for _g56_t in ask_user_async Ask_User askuserquestion; do g56_question "$G56_D" "" "$_g56_t"; done
+  g56_raw "$G56_D" user-wait PreToolUse "$(g56_in PreToolUse "" "" permission_prompt)"
+  g56_raw "$G56_D" user-wait Stop "$(g56_in Stop "" ask_user permission_prompt)"
+  g56_raw "$G56_D" user-wait "" "$(g56_in Notification "" ask_user permission_prompt)"
+  assert_eq "56f: nor does a tool of another name, nor an event that asks nothing" "|" "$(g56_settle 0)|$(g56_files "$G56_D")"
+  g49_reset; G56_D=$(g56_proj f2); _g56_pids=""
+  ( g56_question "$G56_D" ) & _g56_pids="$!"
+  ( g56_dialog "$G56_D" ) & _g56_pids="$_g56_pids $!"
+  # shellcheck disable=SC2086
+  wait $_g56_pids; g56_settle 1 > /dev/null; g56_dialog "$G56_D"
+  assert_eq "56f: one question seen by two hooks reports one start" "started:question" "$(g56_settle 1)"
+
+  # --- 56g: both spellings of the input ---
+  # g56_flow <name> <ask> <next> <question> <answer> <helper ask> -- one run of each, given as stdin texts.
+  g56_flow() {
+    g49_reset; G56_D=$(g56_proj "g-$1")
+    g56_raw "$G56_D" user-wait Notification "$2"; g56_settle 1 > /dev/null; g56_raw "$G56_D" user-wait-end PreToolUse "$3"; g56_settle 2 > /dev/null
+    g56_raw "$G56_D" user-wait PreToolUse "$4"; g56_settle 3 > /dev/null; g56_raw "$G56_D" user-wait-end PostToolUse "$5"; g56_settle 4 > /dev/null
+    g56_raw "$G56_D" user-wait Notification "$6"
+    printf '%s|%s' "$(g56_settle 5)" "$(g56_files "$G56_D")"
+  }
+  G56_WANT="started:permission finished started:question finished started:permission|.user-wait-on .user-wait.sub-h1"
+  assert_eq "56g: input with snake_case names is read" "$G56_WANT" \
+    "$(g56_flow snake '{"notification_type":"permission_prompt"}' '{"tool_name":"Bash"}' '{"tool_name":"AskUserQuestion"}' '{"tool_name":"AskUserQuestion"}' '{"notification_type":"permission_prompt","agent_id":"h1"}')"
+  assert_eq "56g: input with camelCase and with snake_case names is read the same" "$G56_WANT" \
+    "$(g56_flow camel '{"notificationType":"permission_prompt"}' '{"toolName":"bash"}' '{"toolName":"ask_user"}' '{"toolName":"ask_user"}' '{"notificationType":"permission_prompt","agentId":"h1"}')"
+  assert_eq "56g: a snake_case null leaves the camelCase name" "$G56_WANT" \
+    "$(g56_flow null '{"notification_type":null,"notificationType":"permission_prompt","agent_id":null}' '{"tool_name":null,"toolName":"bash"}' '{"tool_name":null,"toolName":"ask_user"}' '{"tool_name":null,"toolName":"ask_user"}' '{"notificationType":"permission_prompt","agent_id":null,"agentId":"h1"}')"
+
+  # --- 56h (matrix row 6): the server ---
+  g49_reset; G56_D=$(g56_proj h1); echo 5 > "$G49_ACT.sleep"; g56_ask "$G56_D"
+  assert_eq "56h: a server that never answers does not delay the hook ($G56_MS ms)" "0||yes" \
+    "$(g56_silent)|$([ "$G56_MS" -lt 1500 ] && echo yes || echo no)"
+  g49_wait 1 > /dev/null; sleep 1; g56_next "$G56_D"
+  assert_eq "56h: nor the hook of the next tool call ($G56_MS ms)" "0||yes" "$(g56_silent)|$([ "$G56_MS" -lt 1500 ] && echo yes || echo no)"
+  rm -f "$G49_ACT.sleep"
+  assert_eq "56h: the end of an unanswered start is still sent" "started:permission finished" "$(g56_settle 2)"
+  G56_D=$(g56_proj h2); sed 's/127\.0\.0\.1:[0-9]*/127.0.0.1:1/' "$G56_D/.stride_auth.md" > "$G56_D/a" && mv "$G56_D/a" "$G56_D/.stride_auth.md"
+  g56_ask "$G56_D"; _g56_r=$(g56_silent); sleep 1.5; g56_end "$G56_D" Stop
+  assert_eq "56h: a server that cannot be reached leaves the hook silent with exit 0" "0| 0|" "$_g56_r $(g56_silent)"
+  g49_reset; G56_D=$(g56_proj h3); echo 500 > "$G49_ACT.status"
+  g56_ask "$G56_D"; _g56_r=$(g56_silent); g56_settle 1 > /dev/null; g56_next "$G56_D"
+  assert_eq "56h: a server error leaves the hook silent with exit 0" "0| 0|" "$_g56_r $(g56_silent)"
+  g56_settle 2 > /dev/null; rm -f "$G49_ACT.status"; g56_next "$G56_D" h9
+  assert_eq "56h: an end the server failed on is sent again at the next event" "started:permission finished finished|" \
+    "$(g56_settle 3)|$(g56_files "$G56_D")"
+  g49_reset; G56_D=$(g56_proj h4); g56_ask "$G56_D"; g56_settle 1 > /dev/null
+  echo 409 > "$G49_ACT.status"; printf '{"error":"claim_expired"}' > "$G49_ACT.body"; g56_next "$G56_D"; g56_settle 2 > /dev/null
+  assert_eq "56h: a claim that is over stops the reports as for a heartbeat" "0||4242:777|" \
+    "$(g56_silent)|$(cat "$G56_D/.stride/.heartbeat-stopped" 2>/dev/null)|$(g56_files "$G56_D")"
+  g49_reset; G56_D=$(g56_proj h5); echo 1 > "$G49_ACT.sleep"
+  g56_ask "$G56_D"; g49_wait 1 > /dev/null; g56_end "$G56_D" Stop; sleep 0.3
+  assert_eq "56h: an end during the start's post waits for it, and then goes out" "started:permission|started:permission finished" \
+    "$(g56_seen)|$(g56_settle 2)"
+  g49_reset; G56_D=$(g56_proj h6); printf 'dead.1\n' > "$G56_D/.stride/.user-wait-lock.4242.777"
+  g56_ask "$G56_D"; g49_wait 1 120 > /dev/null; sleep 0.5
+  assert_eq "56h: a lock left by a dead worker is taken over and released" "started:permission|no" \
+    "$(g56_seen)|$(g49_has "$G56_D/.stride/.user-wait-lock.4242.777")"
+
+  # --- 56i (matrix row 7): nothing to report to ---
+  g56_nothing() { # <label> <project>
+    g49_reset; g56_ask "$2"; _g56_r=$(g56_silent); g56_question "$2"; sleep 1.5; _g56_r="$_g56_r $(g56_files "$2")"
+    g56_end "$2" Stop; sleep 0.5
+    assert_eq "56i: $1" "0|  0| 0 " "$_g56_r $(g56_silent) $(g49_count) $(g56_files "$2")"
+  }
+  G56_D=$(g56_proj i1); rm -f "$G56_D/.stride-env-cache"
+  g56_nothing "nothing is sent without a claimed task" "$G56_D"
+  G56_D=$(g56_proj i2); printf "TASK_ID='4242'\n" > "$G56_D/.stride-env-cache"
+  g56_nothing "nothing is sent for a claim that has no claim id" "$G56_D"
+  G56_D=$(g56_proj i3); printf '4242:777\n' > "$G56_D/.stride/.heartbeat-completed"
+  g56_nothing "nothing is sent for a completed task" "$G56_D"
+  G56_D=$(g56_proj i4); G56_ENV="STRIDE_LIVE_REPORTING=0"
+  g56_nothing "nothing is sent with live reporting off in the environment" "$G56_D"
+  G56_ENV=""
+  G56_D=$(g56_proj i5); printf 'live_reporting: off\n' > "$G56_D/.stride.md"
+  g56_nothing "nothing is sent with live reporting off in .stride.md" "$G56_D"
+  g49_reset; G56_D=$(g56_proj i6); g56_ask "$G56_D"; g56_settle 1 > /dev/null
+  printf 'live_reporting: off\n' > "$G56_D/.stride.md"; g56_next "$G56_D"
+  assert_eq "56i: turned off during a wait, no end is sent and the record is cleared" "started:permission|" \
+    "$(g56_settle 1)|$(g56_files "$G56_D")"
+
+  # --- 56j: the claim's own end and the next claim ---
+  g49_reset; G56_D=$(g56_proj j1); g56_ask "$G56_D"; g56_ask "$G56_D" h1; g56_settle 1 > /dev/null
+  g56_post "$G56_D" 4242/complete PATCH '{"data":{"id":4242,"identifier":"W9001","needs_review":true},"hooks":[]}'
+  assert_eq "56j: completing the task clears the plugin's record of the wait" "4242:777|" \
+    "$(cat "$G56_D/.stride/.heartbeat-completed" 2>/dev/null)|$(g56_files "$G56_D")"
+  assert_eq "56j: and sends no end, as the server ends it" "started:permission" "$(g56_settle 1)"
+  g49_reset; G56_D=$(g56_proj j2); g56_ask "$G56_D"; g56_ask "$G56_D" h1; g56_settle 1 > /dev/null
+  printf '1\n' > "$G56_D/.stride/.user-wait-lock.4242.777"; printf '1\n' > "$G56_D/.stride/.user-wait-refused.4242.777"
+  g56_claim "$G56_D" 778
+  assert_eq "56j: the next claim starts with no wait open" "TASK_CLAIM_ID='778'|" \
+    "$(grep '^TASK_CLAIM_ID=' "$G56_D/.stride-env-cache")|$(g56_files "$G56_D")"
+
+  # --- 56k (matrix row 8): an older server ---
+  for _g56_s in 422 404; do
+    g49_reset; G56_D=$(g56_proj k); g49_stamp "$G56_D" 0
+    echo "$_g56_s" > "$G49_ACT.status"; printf '{"error":"invalid_event"}' > "$G49_ACT.body"
+    g56_ask "$G56_D"; g56_settle 1 > /dev/null
+    g56_next "$G56_D"; g56_ask "$G56_D"; g56_question "$G56_D"; g56_end "$G56_D" Stop
+    assert_eq "56k: a refusal by an older server stops the waiting signal for that claim ($_g56_s)" \
+      "started:permission|.user-wait-refused" "$(g56_settle 1)|$(g56_files "$G56_D")"
+    g49_reset; g49_stamp "$G56_D" -61; g49_run "$G56_D"
+    assert_eq "56k: heartbeats go on after an older server refused the waiting signal ($_g56_s)" "1|heartbeat|no" \
+      "$(g49_wait 1)|$(g49_last '.body | fromjson | .events[0].step')|$(g49_has "$G56_D/.stride/.heartbeat-stopped")"
+    g49_reset; g56_claim "$G56_D" 778; g49_wait 1 > /dev/null; g49_reset; g56_ask "$G56_D"
+    assert_eq "56k: the claim after a refusal tries the waiting signal again ($_g56_s)" "started:permission|778" \
+      "$(g56_settle 1)|$(g49_last '.body | fromjson | .claim_id')"
+  done
+
+  # --- 56l: what is sent and stored ---
+  g49_reset; G56_D=$(g56_proj l)
+  G56_TAIL='],"client":{"plugin":"stride-copilot","version":"'"$G49_VER"'"}}'
+  g56_ask "$G56_D" a1b2; g56_settle 1 > /dev/null
+  _g56_r=$(g49_last .body); _g56_rec=$(cat "$G56_D/.stride/.user-wait.4242.777.sub-a1b2" "$G56_D/.stride/.user-wait-on.4242.777" | sed 's/^[0-9]\{10\}$/TIME/' | tr '\n' ' ')
+  g56_next "$G56_D" a1b2; g49_wait 2 > /dev/null; sleep 0.3
+  assert_eq "56l: the request body holds only the fields the waiting signal page lists" \
+    '{"claim_id":777,"events":[{"step":"user_wait","state":"started","kind":"permission"}'"$G56_TAIL"'|{"claim_id":777,"events":[{"step":"user_wait","state":"finished"}'"$G56_TAIL" \
+    "$_g56_r|$(g49_last .body)"
+  assert_eq "56l: it goes to the task's route with the token from .stride_auth.md" \
+    "POST /api/tasks/4242/activity Bearer $G49_TOKEN" "$(g49_last '.method + " " + .path + " " + .auth')"
+  assert_eq "56l: the records hold the kind and the time alone" "permission TIME permission " "$_g56_rec"
+  # A failed post writes a log line, so look with one present.
+  echo 500 > "$G49_ACT.status"; g56_ask "$G56_D"; g56_question "$G56_D" "" ask_user; g56_settle 4 > /dev/null
+  assert_contains "56l: a failed post is logged" "task=4242 step=user_wait http=500" "$(cat "$G56_D/.stride/heartbeat.log" 2>/dev/null)"
+  assert_eq "56l: no prompt text, command or tool name reaches the body, the log or a file" "none" \
+    "$(grep -rlE 'G56[A-Z]+SENTINEL|ask_user|AskUserQuestion' "$G49_LOG" "$G56_D/.stride" 2>/dev/null || echo none)"
+  assert_eq "56l: nor does the token reach a file" "none" "$(grep -rl "$G49_TOKEN" "$G56_D/.stride" 2>/dev/null || echo none)"
+
+  # --- 56m: broken hook input ---
+  # g56_bad <label> <stdin>... -- none of them starts or ends a wait.
+  g56_bad() {
+    local _l="$1" _i _e _bad=""
+    shift
+    g49_reset; G56_D=$(g56_proj m)
+    for _i in "$@"; do
+      for _e in Notification PreToolUse; do
+        g56_raw "$G56_D" user-wait "$_e" "$_i"
+        [ "$(g56_silent)|$(g56_files "$G56_D")" = "0||" ] || _bad="$_bad start $_e:[$_i]"
+      done
+    done
+    g56_ask "$G56_D"; g56_settle 1 > /dev/null
+    for _i in "$@"; do
+      for _e in PreToolUse PostToolUse PostToolUseFailure SubagentStop Stop UserPromptSubmit SessionEnd; do
+        # An object with no agent id is the main agent's turn, prompt or session end.
+        case "$_i:$_e" in '{}:'Stop | '{}:'UserPromptSubmit | '{}:'SessionEnd | '{"notification'*:[SU]* | '{"tool'*:[SU]*) continue ;; esac
+        g56_raw "$G56_D" user-wait-end "$_e" "$_i"
+        [ "$(g56_silent)" = "0|" ] || _bad="$_bad end $_e:[$_i]"
+      done
+    done
+    assert_eq "56m: $_l sends nothing and exits 0" "|started:permission|.user-wait-on .user-wait.main" \
+      "$_bad|$(g56_settle 1)|$(g56_files "$G56_D")"
+  }
+  g56_bad "empty hook input" "" " " $'\n'
+  g56_bad "hook input that is not JSON" 'not json' '{"notification_type":"permission_pro' '<x/>'
+  g56_bad "hook input without the expected fields" '{}' '[1]' '7' 'null' '"permission_prompt"' \
+    '{"notification_type":7}' '{"notification_type":["permission_prompt"]}' '{"tool_name":7}' '{"tool_name":""}' '{"tool_name":{"a":"ask_user"}}'
+  for _g56_x in '"../x"' '7' '"a.b"' '"ab\n"' '""' '"a b"' '{"a":1}' "\"$(printf 'a%.0s' $(seq 1 65))\""; do
+    g49_reset; G56_D=$(g56_proj m2); _g56_i='{"agent_id":'"$_g56_x"',"notification_type":"permission_prompt","tool_name":"Bash"}'
+    g56_raw "$G56_D" user-wait Notification "$_g56_i"; _g56_r=$(g56_silent)
+    printf 'permission\n1\n' > "$G56_D/.stride/.user-wait.4242.777.main"
+    for _g56_e in PreToolUse Stop SubagentStop UserPromptSubmit; do g56_raw "$G56_D" user-wait-end "$_g56_e" "$_g56_i"; _g56_r="$_g56_r$(g56_silent)"; done
+    assert_eq "56m: an agent id that is no plain name starts and ends nothing [${_g56_x:0:12}]" "0|0|0|0|0|/.user-wait.main" "$_g56_r/$(g56_files "$G56_D")"
+  done
+
+  # --- 56n (integration): through hooks.json's own commands ---
+  # g56_event <project> <event> <input> -- every command Copilot would run for
+  # it, a matcher read as a whole-value regex on the tool name or the type.
+  g56_event() {
+    local _key _m _cmd _out
+    _key=$(printf '%s' "$3" | jq -r '.notification_type // .tool_name // ""')
+    while IFS=$'\t' read -r _m _cmd; do
+      [ "$_m" = "-" ] || grep -qE -- "^($_m)\$" <<< "$_key" || continue
+      case "$_cmd" in *stride-stop-gate.sh) continue ;; esac
+      _out=$(printf '%s' "$3" | CLAUDE_PLUGIN_ROOT="$G56_ROOT" CLAUDE_PROJECT_DIR="$1" bash -c "$_cmd" 2>&1) || G56_BAD="$G56_BAD $2:exit"
+      [ -z "$_out" ] || G56_BAD="$G56_BAD $2:printed"
+    done < <(jq -r --arg e "$2" '.hooks[$e][]? | (.matcher // "-") as $m | .hooks[] | $m + "\t" + .command' "$G56_HOOKS")
+  }
+  g49_reset; G56_BAD=""; G56_D=$(g56_proj n); g49_stamp "$G56_D" 0
+  g56_event "$G56_D" PreToolUse "$(g56_in PreToolUse "" Bash "" '{"tool_input":{"command":"ls"}}')"
+  g56_event "$G56_D" Notification "$(g56_in Notification "" "" agent_idle)"
+  g56_event "$G56_D" Notification "$(g56_in Notification "" "" permission_prompt)"; g56_settle 1 > /dev/null
+  g56_event "$G56_D" PostToolUse "$(g56_in PostToolUse "" Bash "" '{"tool_input":{"command":"ls"},"tool_response":{"stdout":""}}')"
+  g56_event "$G56_D" PreToolUse "$(g56_in PreToolUse "" Bash "" '{"tool_input":{"command":"ls"}}')"; g56_settle 2 > /dev/null
+  g56_event "$G56_D" Stop "$(g56_in Stop)"
+  assert_eq "56n: the hooks run through hooks.json's own commands report one start and one end" "started:permission finished|" \
+    "$(g56_settle 2)|$G56_BAD"
+  g49_reset; g56_event "$G56_D" PreToolUse "$(g56_in PreToolUse "" AskUserQuestion)"
+  g56_event "$G56_D" Notification "$(g56_in Notification "" "" elicitation_dialog)"; g56_settle 1 > /dev/null
+  g56_event "$G56_D" PostToolUse "$(g56_in PostToolUse "" AskUserQuestion)"; g56_settle 2 > /dev/null
+  g56_event "$G56_D" SessionEnd "$(g56_in SessionEnd)"
+  assert_eq "56n: and the same for a question" "started:question finished|" "$(g56_settle 2)|$G56_BAD"
+
+  # --- 56o: the shared functions, the PowerShell half and the docs ---
+  G56_REF="$SCRIPT_DIR/../../stride/hooks/stride-hook.sh"
+  if [ -f "$G56_REF" ] && grep -q '^stride_user_wait_sync() {' "$G56_REF"; then
+    for _g56_fn in stride_user_wait_read stride_user_wait_kind stride_user_wait_lock stride_user_wait_sync; do
+      _g56_a=$(awk -v f="$_g56_fn() {" '$0 == f {on=1} on {print} on && /^}$/ {exit}' "$HOOK_SCRIPT")
+      _g56_b=$(awk -v f="$_g56_fn() {" '$0 == f {on=1} on {print} on && /^}$/ {exit}' "$G56_REF")
+      assert_eq "56o: $_g56_fn is stride's, byte for byte" "same" \
+        "$([ -n "$_g56_a" ] && [ "$_g56_a" = "$_g56_b" ] && echo same || echo differs)"
+    done
+  else
+    echo "  SKIP: 56o: ../stride/hooks/stride-hook.sh is not beside this checkout"
+  fi
+  if command -v pwsh > /dev/null 2>&1; then
+    # One half opens the wait and the other ends it, with the same bytes.
+    g56_ps() { printf '%s' "$4" | CLAUDE_PROJECT_DIR="$1" pwsh -NoProfile -File "$SCRIPT_DIR/stride-hook.ps1" "$2" "$3" 2>&1; }
+    g49_reset; G56_D=$(g56_proj o); g56_ask "$G56_D"; g56_settle 1 > /dev/null
+    _g56_r=$(g56_ps "$G56_D" user-wait-end PreToolUse "$(g56_in PreToolUse "" Bash)"); g49_wait 2 80 > /dev/null; sleep 0.5
+    _g56_r="$_g56_r$(g56_ps "$G56_D" user-wait Notification "$(g56_in Notification "" "" permission_prompt)")"; g49_wait 3 80 > /dev/null; sleep 1.5
+    g56_next "$G56_D"; g56_settle 4 > /dev/null
+    assert_eq "56o: each half ends the wait the other opened, silently" "|started:permission finished started:permission finished|" \
+      "$_g56_r|$(g56_seen)|$(g56_files "$G56_D")"
+    assert_eq "56o: with the same request bytes" "2 2" \
+      "$(jq -r '[.method, .path, .ctype, .ua, .auth, .hex] | join("|")' "$G49_LOG" | sort | uniq -c | awk '{print $1}' | tr '\n' ' ' | sed 's/ $//')"
+  else
+    echo "  SKIP: 56o: pwsh missing -- the cross-script comparison needs it"
+  fi
+  assert_eq "56o: HOOK_RESEARCH.md answers the three questions and names the release read, the starts, the ends and the limits" "7" \
+    "$(for _t in '1.0.129' 'approved by a rule' 'for `ask_user`' 'after a no' '### What starts a wait' '### What ends a wait' '### What stays undetected'; do
+         grep -qF -- "$_t" "$G56_ROOT/docs/HOOK_RESEARCH.md" && echo y; done | wc -l | tr -d ' ')"
+  assert_eq "56o: the README, SECURITY.md and the CHANGELOG name the signal and the switch" "3" \
+    "$(for _t in README.md SECURITY.md CHANGELOG.md; do
+         grep -q '"step":"user_wait"' "$G56_ROOT/$_t" && grep -q 'STRIDE_LIVE_REPORTING' "$G56_ROOT/$_t" && echo y; done | wc -l | tr -d ' ')"
+
+  # --- 56p: break-it ---
+  # g56_break <sed script> -> a changed copy, or a path that does not exist.
+  g56_break() {
+    mkdir -p "$G56_DIR/bk/hooks"; cp "$G56_ROOT/plugin.json" "$G56_DIR/bk/" 2>/dev/null
+    sed "$1" "$HOOK_SCRIPT" > "$G56_DIR/bk/hooks/stride-hook.sh"
+    if cmp -s "$G56_DIR/bk/hooks/stride-hook.sh" "$HOOK_SCRIPT"; then echo "$G56_DIR/UNCHANGED"; else echo "$G56_DIR/bk/hooks/stride-hook.sh"; fi
+  }
+  G56_BK=$(g56_break 's/ elif \. == "elicitation_dialog" then "question" else "" end)$/ else "question" end)/')
+  g49_reset; G56_D=$(g56_proj p1); g56_raw "$G56_D" user-wait Notification "$(g56_in Notification "" "" agent_idle)" "$G56_BK"
+  assert_eq "56p: break-it -- without the type check another notification starts a wait" "started:question|.user-wait-on .user-wait.main" "$(g56_settle 1)|$(g56_files "$G56_D")"
+  G56_BK=$(g56_break 's/^      PreToolUse:question) _kind=question ;;$/      PreToolUse:*) _kind=question ;;/')
+  g49_reset; G56_D=$(g56_proj p2); g56_raw "$G56_D" user-wait PreToolUse "$(g56_in PreToolUse "" Bash)" "$G56_BK"
+  assert_eq "56p: break-it -- without the tool check an ordinary tool call starts a wait" "started:question|.user-wait-on .user-wait.main" "$(g56_settle 1)|$(g56_files "$G56_D")"
+  G56_BK=$(g56_break 's/&& stride_user_wait_fresh "\$_mine"; then/\&\& false; then/')
+  g49_reset; G56_D=$(g56_proj p3); g56_ask "$G56_D"; g56_next "$G56_D" "" "$G56_BK"
+  assert_eq "56p: break-it -- without the age check a tool call beside the prompt ends it" "|" "$(g56_settle 0)|$(g56_files "$G56_D")"
+  G56_BK=$(g56_break '/^  STRIDE_POST_CODE=\$_code$/d')
+  g49_reset; G56_D=$(g56_proj p4); echo 422 > "$G49_ACT.status"; g56_ask "$G56_D" "" "$G56_BK"; g56_settle 1 > /dev/null
+  assert_eq "56p: break-it -- without the post's status code a refusal is not noticed" ".user-wait-on .user-wait.main" "$(g56_files "$G56_D")"
+  # PreToolUse is fail-closed: an error inside must still exit 0.
+  G56_BK=$(g56_break 's/^  local _d="\$PROJECT_DIR\/\.stride" _ev="\${2:-}" _f.*$/  local _d="$PROJECT_DIR\/.stride" _ev="$NO_SUCH_VARIABLE"/')
+  g56_next "$G56_D" "" "$G56_BK"
+  assert_eq "56p: an error inside the waiting code still prints nothing and exits 0" "0|" "$(g56_silent)"
+  g56_ask "$G56_D" "" "$G56_BK"
+  assert_eq "56p: the same for the hook of a prompt" "0|" "$(g56_silent)"
+
+  g49_reset
+  kill "$G56_SRV_PID" 2>/dev/null || :
+  wait "$G56_SRV_PID" 2>/dev/null || :
 fi
 
 # ============================================================

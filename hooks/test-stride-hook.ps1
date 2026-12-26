@@ -7234,6 +7234,326 @@ $null = Invoke-HookScript -InputJson '' -Phase 'step explorer done' -ProjectDir 
 Assert-Eq "35i: any other argument sends nothing" '0' ([string](Get-G34Quiet))
 Reset-G34
 
+# ============================================================
+# Test Group 38: W3390 -- the waiting signal (PowerShell)
+# ============================================================
+# Mirrors bash Group 56 against Group 34's stand-in, which is still running;
+# bash 56o drives both scripts against one server and compares the bytes. An
+# agent id in a notification is an assumption, as docs/HOOK_RESEARCH.md says.
+Write-Host ""
+Write-Host "=== Test Group 38: W3390 waiting for the user (PowerShell) ==="
+
+# 38a: every waiting command of hooks.json is one this script knows.
+$g38Hooks = Get-Content -Raw (Join-Path $PSScriptRoot 'hooks.json') | ConvertFrom-Json
+$g38Reg = @(foreach ($g38P in $g38Hooks.hooks.PSObject.Properties) {
+        foreach ($g38G in $g38P.Value) { foreach ($g38H in $g38G.hooks) {
+                if ($g38H.command -match 'stride-hook\.sh (user-wait.*)$') { "$($g38P.Name)=$($Matches[1])" } } } })
+Assert-Eq "38a: the waiting hooks run for these events, each named in its command" (
+    'Notification=user-wait Notification|PostToolUse=user-wait-end PostToolUse|PostToolUseFailure=user-wait-end PostToolUseFailure|' +
+    'PreToolUse=user-wait PreToolUse|PreToolUse=user-wait-end PreToolUse|SessionEnd=user-wait-end SessionEnd|Stop=user-wait-end Stop|' +
+    'SubagentStop=user-wait-end SubagentStop|UserPromptSubmit=user-wait-end UserPromptSubmit') (($g38Reg | Sort-Object) -join '|')
+
+function New-G38Project { param([string]$Name) return (New-G34Project "g38$Name" -Claimed) }
+function Invoke-G38Raw {
+    param([string]$Dir, [string]$Phase, [string]$Text)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-HookScript -InputJson $Text -Phase $Phase -ProjectDir $Dir
+    $sw.Stop()
+    return @{ Out = "$($r.ExitCode)|$($r.Stdout)$($r.Stderr)"; Ms = $sw.ElapsedMilliseconds }
+}
+# A hook input; every field but the type, the tool and the agent is a sentinel.
+function Get-G38Input {
+    param([string]$Event, [string]$Agent = '', [string]$Tool = '', [string]$Type = '')
+    $o = @{ session_id = 'G38SESSIONSENTINEL'; hook_event_name = $Event; message = 'G38MESSAGESENTINEL'; prompt = 'G38PROMPTSENTINEL'
+        tool_input = @{ command = "G38COMMANDSENTINEL Bearer $g34Token"; question = 'G38QUESTIONSENTINEL' } }
+    if ($Tool) { $o['tool_name'] = $Tool }
+    if ($Type) { $o['notification_type'] = $Type }
+    if ($Agent) { $o['agent_id'] = $Agent; $o['agent_type'] = 'G38TYPESENTINEL' }
+    return ($o | ConvertTo-Json -Compress -Depth 5)
+}
+function Invoke-G38Ask { param([string]$Dir, [string]$Agent = '', [string]$Type = 'permission_prompt') return (Invoke-G38Raw $Dir 'user-wait Notification' (Get-G38Input 'Notification' $Agent '' $Type)) }
+function Invoke-G38Question { param([string]$Dir, [string]$Tool = 'AskUserQuestion') return (Invoke-G38Raw $Dir 'user-wait PreToolUse' (Get-G38Input 'PreToolUse' '' $Tool)) }
+function Invoke-G38End { param([string]$Dir, [string]$Event = 'PreToolUse', [string]$Agent = '', [string]$Tool = 'Bash') return (Invoke-G38Raw $Dir "user-wait-end $Event" (Get-G38Input $Event $Agent $Tool)) }
+# The user_wait reports received so far, as "started:permission finished".
+function Get-G38Seen {
+    return (@(Get-G34Bodies | ForEach-Object { ($_ | ConvertFrom-Json).events } | Where-Object { $_.step -ceq 'user_wait' } | ForEach-Object {
+                if ($_.PSObject.Properties.Match('kind').Count) { "$($_.state):$($_.kind)" } else { $_.state } }) -join ' ')
+}
+# Waits for N requests, then long enough for a wrong one, and for a record to be
+# old enough that the agent's next tool call ends it.
+function Wait-G38 { param([int]$N) $null = Wait-G34 $N 120; Start-Sleep -Milliseconds 2500; return (Get-G38Seen) }
+# The plugin's own records, without the pair and the children's output files.
+function Get-G38Files {
+    param([string]$Dir)
+    return (@(Get-ChildItem -Force -LiteralPath (Join-Path $Dir '.stride') -Filter '.user-wait*' |
+                Where-Object { $_.Name -cnotmatch '^\.user-wait-child\.' } | ForEach-Object { $_.Name.Replace('.4242.777', '') } | Sort-Object -CaseSensitive) -join ' ')
+}
+# Runs $Calls (each an array of phase and input) at the same moment.
+function Invoke-G38Together {
+    param([string]$Dir, [object[]]$Calls)
+    $procs = @(foreach ($c in $Calls) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = 'pwsh'
+            $psi.Arguments = "-NoProfile -File `"$HookScript`" $($c[0])"
+            $psi.RedirectStandardInput = $true
+            $psi.UseShellExecute = $false
+            $psi.Environment['CLAUDE_PROJECT_DIR'] = $Dir
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $p.StandardInput.Write($c[1]); $p.StandardInput.Close()
+            $p })
+    foreach ($p in $procs) { $p.WaitForExit() }
+}
+$g38Ask = Get-G38Input 'Notification' '' '' 'permission_prompt'
+
+# 38b: a prompt and its answer.
+Reset-G34
+$g38D = New-G38Project 'b1'
+$g38R = Invoke-G38Ask $g38D
+Assert-Eq "38b: a permission prompt reports one start of the kind permission, silently" '0||started:permission' "$($g38R.Out)|$(Wait-G38 1)"
+$g38R = Invoke-G38End $g38D
+$null = Wait-G38 2
+$null = Invoke-G38End $g38D; $null = Invoke-G38End $g38D 'Stop'
+Assert-Eq "38b: going on after the answer reports the end once" '0||started:permission finished|' "$($g38R.Out)|$(Wait-G38 2)|$(Get-G38Files $g38D)"
+Reset-G34
+$g38D = New-G38Project 'b2'
+$g38R = Invoke-G38Question $g38D
+Assert-Eq "38b: a question reports one start of the kind question, silently" '0||started:question' "$($g38R.Out)|$(Wait-G38 1)"
+$g38R = Invoke-G38End $g38D 'PostToolUse' '' 'AskUserQuestion'
+Assert-Eq "38b: and its answer reports the end" '0||started:question finished|' "$($g38R.Out)|$(Wait-G38 2)|$(Get-G38Files $g38D)"
+
+# 38c: several prompts.
+Reset-G34
+$g38D = New-G38Project 'c1'
+Invoke-G38Together $g38D @(@('user-wait Notification', $g38Ask), @('user-wait Notification', (Get-G38Input 'Notification' 'h1' '' 'permission_prompt')))
+Assert-Eq "38c: two prompts at the same moment report one start" 'started:permission' (Wait-G38 1)
+$null = Invoke-G38End $g38D
+Assert-Eq "38c: answering the first of two prompts reports no end" 'started:permission' (Wait-G38 1)
+$null = Invoke-G38End $g38D 'PreToolUse' 'h1'
+Assert-Eq "38c: two open prompts report one end, after the last is answered" 'started:permission finished' (Wait-G38 2)
+Reset-G34
+$g38D = New-G38Project 'c2'
+Invoke-G38Together $g38D @(@('user-wait PreToolUse', (Get-G38Input 'PreToolUse' '' 'ask_user')), @('user-wait Notification', (Get-G38Input 'Notification' '' '' 'elicitation_dialog')))
+Assert-Eq "38c: one question seen by two hooks reports one start" 'started:question' (Wait-G38 1)
+
+Reset-G34
+$g38D = New-G38Project 'c3'
+$null = Invoke-G38Ask $g38D 'h1'; $null = Wait-G38 1
+$null = Invoke-G38Question $g38D; $null = Wait-G38 2
+$null = Invoke-G38End $g38D 'PreToolUse' 'h1'; $null = Wait-G38 2
+$null = Invoke-G38End $g38D 'PostToolUse' '' 'ask_user'
+Assert-Eq "38c: a question during a permission wait reports the new kind, and one end" 'started:permission started:question finished' (Wait-G38 3)
+
+# 38d: ends without an answer.
+foreach ($g38C in @(
+        @('a refused prompt is ended by the next event of the same agent', 'permission', 'PreToolUse', '', 'Bash'),
+        @('a refused prompt of a helper is ended by the helper that stops', 'permission', 'SubagentStop', 'h1', ''),
+        @('a dismissed question is ended by the next event of the same agent', 'question', 'PreToolUse', '', 'Bash'),
+        @('a question that failed ends', 'question', 'PostToolUseFailure', '', 'ask_user'),
+        @('the end of the turn ends a wait that is still open', 'permission', 'Stop', '', ''),
+        @("the user's next prompt ends every wait", 'permission', 'UserPromptSubmit', 'both', ''),
+        @('the end of the session ends every wait', 'permission', 'SessionEnd', 'both', ''))) {
+    Reset-G34
+    $g38D = New-G38Project 'd'
+    $g38Who = if ($g38C[3] -ceq 'both') { '' } else { $g38C[3] }
+    if ($g38C[1] -ceq 'question') { $null = Invoke-G38Question $g38D } else { $null = Invoke-G38Ask $g38D $g38Who }
+    if ($g38C[3] -ceq 'both') { $null = Invoke-G38Ask $g38D 'h1' }
+    $null = Wait-G38 1
+    $null = Invoke-G38End $g38D $g38C[2] $g38Who $g38C[4]
+    Assert-Eq "38d: $($g38C[0])" "started:$($g38C[1]) finished|" "$(Wait-G38 2)|$(Get-G38Files $g38D)"
+}
+
+# 38e: work that is not the waiting agent going on.
+Reset-G34
+$g38D = New-G38Project 'e1'
+[IO.File]::WriteAllText((Join-Path $g38D '.stride/.heartbeat-last'), "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n")
+$null = Invoke-G38Ask $g38D; $null = Wait-G38 1
+foreach ($g38E in @('PreToolUse', 'Stop', 'SubagentStop', 'UserPromptSubmit')) { $null = Invoke-G38End $g38D $g38E 'h1' }
+Assert-Eq "38e: a helper's tool call does not end the main agent's wait" 'started:permission' (Wait-G38 1)
+$null = Invoke-G38Raw $g38D 'heartbeat' ''
+$null = Invoke-G38End $g38D 'PostToolUse'; $null = Invoke-G38End $g38D 'PostToolUse' '' 'ask_user'; $null = Invoke-G38End $g38D 'SubagentStop'
+$null = Invoke-G38End $g38D 'Notification'; $null = Invoke-G38Raw $g38D 'user-wait-end' (Get-G38Input 'Stop')
+Assert-Eq "38e: nor do a heartbeat, another tool's result and an event that ends nothing" 'started:permission|.user-wait-on .user-wait.main' "$(Wait-G38 1)|$(Get-G38Files $g38D)"
+Reset-G34
+$g38D = New-G38Project 'e2'
+$g38F = Join-Path $g38D '.stride/.user-wait.4242.777.main'
+[IO.File]::WriteAllText($g38F, "permission`n$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n")
+$null = Invoke-G38End $g38D
+Assert-Eq "38e: a tool call of the same message does not end the prompt opened beside it" '.user-wait.main' (Get-G38Files $g38D)
+foreach ($g38T in @('permission', "permission`nx", "permission`n99999999999", "permission`n9999999999999", "permission`n0899999999")) {
+    [IO.File]::WriteAllText($g38F, "$g38T`n")
+    $null = Invoke-G38End $g38D
+    Assert-Eq "38e: a record with no usable time counts as old [$($g38T.Replace("`n", ' '))]" 'False' ([string](Test-Path -LiteralPath $g38F))
+}
+$null = Wait-G38 0
+
+# 38f: what starts no wait.
+Reset-G34
+$g38D = New-G38Project 'f'
+foreach ($g38T in @('agent_idle', 'agent_completed', 'shell_completed', 'shell_detached_completed', 'Permission_Prompt')) { $null = Invoke-G38Ask $g38D '' $g38T }
+Assert-Eq "38f: a notification of another type starts no wait" '0|' "$(Get-G34Quiet)|$(Get-G38Files $g38D)"
+$null = Invoke-G38Question $g38D 'Bash'; $null = Invoke-G38End $g38D; $null = Invoke-G38End $g38D 'PostToolUse'
+$null = Invoke-G38Question $g38D 'Ask_User'; $null = Invoke-G38Raw $g38D 'user-wait Stop' $g38Ask; $null = Invoke-G38Raw $g38D 'user-wait' $g38Ask
+Assert-Eq "38f: a request approved by a rule starts no wait" '0|' "$(Get-G34Quiet)|$(Get-G38Files $g38D)"
+
+# 38g: both spellings, read from the file a start leaves.
+$g38Want = 'main=permission sub-h1=question main=question'
+foreach ($g38C in @(
+        @('snake_case', '{"notification_type":"permission_prompt"}', '{"notification_type":"elicitation_dialog","agent_id":"h1"}', '{"tool_name":"ask_user"}'),
+        @('camelCase', '{"notificationType":"permission_prompt"}', '{"notificationType":"elicitation_dialog","agentId":"h1"}', '{"toolName":"ask_user"}'),
+        @('null snake_case', '{"notification_type":null,"notificationType":"permission_prompt","agent_id":null}', '{"agent_id":null,"agentId":"h1","notificationType":"elicitation_dialog"}', '{"toolName":"ask_user","tool_name":null}'))) {
+    Reset-G34
+    $g38D = New-G38Project 'g'
+    $g38Got = @()
+    foreach ($g38N in @(@(1, 'Notification', 'main'), @(2, 'Notification', 'sub-h1'), @(3, 'PreToolUse', 'main'))) {
+        $null = Invoke-G38Raw $g38D "user-wait $($g38N[1])" $g38C[$g38N[0]]
+        $g38F = Join-Path $g38D ".stride/.user-wait.4242.777.$($g38N[2])"
+        $g38Got += "$($g38N[2])=" + $(if (Test-Path -LiteralPath $g38F) { @(Get-Content -LiteralPath $g38F)[0] } else { '' })
+    }
+    Assert-Eq "38g: input with camelCase and with snake_case names is read the same ($($g38C[0]))" $g38Want ($g38Got -join ' ')
+    $null = Wait-G38 1
+}
+
+# 38h: the server.
+Reset-G34
+$g38D = New-G38Project 'h0'
+$g38Fast = (Invoke-G38Ask $g38D).Ms
+$null = Wait-G38 1
+Reset-G34 '202 5'
+$g38D = New-G38Project 'h1'
+$g38R = Invoke-G38Ask $g38D
+Assert-Eq "38h: a server that never answers does not delay the hook ($($g38R.Ms) ms against $g38Fast ms)" '0||True' "$($g38R.Out)|$(($g38R.Ms - $g38Fast) -lt 1500)"
+$null = Wait-G34 1 120
+$g38R = Invoke-G38End $g38D 'Stop'
+Assert-Eq "38h: nor the hook of the end ($($g38R.Ms) ms)" '0||True' "$($g38R.Out)|$(($g38R.Ms - $g38Fast) -lt 1500)"
+Set-Content -LiteralPath $g34Ctl -Value '202 0' -NoNewline
+Assert-Eq "38h: the end of an unanswered start is still sent" 'started:permission finished' (Wait-G38 2)
+Reset-G34 '500 0'
+$g38D = New-G38Project 'h2'
+$g38R = Invoke-G38Ask $g38D
+$g38S = Wait-G38 1
+Set-Content -LiteralPath $g34Ctl -Value '202 0' -NoNewline
+Assert-Eq "38h: a server error leaves the hook silent with exit 0" '0||started:permission' "$($g38R.Out)|$g38S"
+$g38D = New-G38Project 'h3'
+[IO.File]::WriteAllText((Join-Path $g38D '.stride_auth.md'), "- **API URL:** ``http://127.0.0.1:1```n- **API Token:** ``$g34Token```n")
+$g38R = Invoke-G38Ask $g38D; Start-Sleep -Milliseconds 2500
+Assert-Eq "38h: a server that cannot be reached leaves the hook silent with exit 0" '0|0|' "$($g38R.Out)$((Invoke-G38End $g38D 'Stop').Out)"
+
+Reset-G34
+$g38D = New-G38Project 'h4'
+[IO.File]::WriteAllText((Join-Path $g38D '.stride/.user-wait-lock.4242.777'), "dead.1`n")
+$null = Invoke-G38Ask $g38D
+Assert-Eq "38h: a lock left by a dead worker is taken over and released" 'started:permission|False' "$(Wait-G38 1)|$(Test-Path -LiteralPath (Join-Path $g38D '.stride/.user-wait-lock.4242.777'))"
+Set-Content -LiteralPath $g34Ctl -Value '500 0' -NoNewline
+$null = Invoke-G38End $g38D; $null = Wait-G38 2
+Set-Content -LiteralPath $g34Ctl -Value '202 0' -NoNewline
+$null = Invoke-G38End $g38D 'PreToolUse' 'h9'
+Assert-Eq "38h: an end the server failed on is sent again at the next event" 'started:permission finished finished|' "$(Wait-G38 3)|$(Get-G38Files $g38D)"
+Reset-G34
+$g38D = New-G38Project 'h5'
+$null = Invoke-G38Ask $g38D; $null = Wait-G38 1
+Set-Content -LiteralPath $g34Ctl -Value '409 0' -NoNewline
+$null = Invoke-G38End $g38D
+Assert-Eq "38h: a claim that is over stops the reports as for a heartbeat" 'started:permission finished|4242:777|' (
+    "$(Wait-G38 2)|$(@(Get-Content (Join-Path $g38D '.stride/.heartbeat-stopped') -ErrorAction SilentlyContinue) -join '')|$(Get-G38Files $g38D)")
+$null = Invoke-G38Ask $g38D
+Assert-Eq "38h: and the next prompt sends nothing" 'started:permission finished|' "$(Wait-G38 2)|$(Get-G38Files $g38D)"
+
+# 38i: nothing to report to.
+function Assert-G38Nothing {
+    param([string]$Label, [string]$Dir)
+    Reset-G34
+    $a = Invoke-G38Ask $Dir
+    $kept = "$(Get-G34Quiet)|$(Get-G38Files $Dir)"
+    $b = Invoke-G38End $Dir 'Stop'
+    Assert-Eq "38i: $Label" '0||0||0||0|' "$($a.Out)|$kept|$($b.Out)|$(Get-G34Quiet)|$(Get-G38Files $Dir)"
+}
+$g38D = New-G38Project 'i1'; Remove-Item -Force (Join-Path $g38D '.stride-env-cache')
+Assert-G38Nothing "nothing is sent without a claimed task" $g38D
+$g38D = New-G38Project 'i2'; [IO.File]::WriteAllText((Join-Path $g38D '.stride-env-cache'), "TASK_ID='4242'`n")
+Assert-G38Nothing "nothing is sent for a claim that has no claim id" $g38D
+$g38D = New-G38Project 'i5'; [IO.File]::WriteAllText((Join-Path $g38D '.stride/.heartbeat-completed'), "4242:777`n")
+Assert-G38Nothing "nothing is sent for a completed task" $g38D
+$g38D = New-G38Project 'i3'; $env:STRIDE_LIVE_REPORTING = '0'
+Assert-G38Nothing "nothing is sent with live reporting off in the environment" $g38D
+Remove-Item Env:STRIDE_LIVE_REPORTING
+$g38D = New-G38Project 'i4'; [IO.File]::WriteAllText((Join-Path $g38D '.stride.md'), "live_reporting: off`n")
+Assert-G38Nothing "nothing is sent with live reporting off in .stride.md" $g38D
+
+Reset-G34
+$g38D = New-G38Project 'i6'
+$null = Invoke-G38Ask $g38D; $null = Wait-G38 1
+[IO.File]::WriteAllText((Join-Path $g38D '.stride.md'), "live_reporting: off`n")
+$null = Invoke-G38End $g38D
+Assert-Eq "38i: turned off during a wait, no end is sent and the record is cleared" 'started:permission|' "$(Wait-G38 1)|$(Get-G38Files $g38D)"
+
+# 38j: the claim's own end and the next claim.
+Reset-G34
+$g38D = New-G38Project 'j1'
+$null = Invoke-G38Ask $g38D; $null = Invoke-G38Ask $g38D 'h1'; $null = Wait-G38 1
+$g38In = @{ session_id = 's'; tool_name = 'Bash'; tool_input = @{ command = "curl -sS -X PATCH $g34Api/api/tasks/4242/complete -d @p.json | tee r.json" }
+    tool_response = @{ stdout = '{"data":{"id":4242,"identifier":"W9001","needs_review":true},"hooks":[]}' } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-G38Raw $g38D 'post' $g38In
+Assert-Eq "38j: completing the task clears the plugin's record of the wait, and sends no end" 'True||started:permission' (
+    "$(Test-Path -LiteralPath (Join-Path $g38D '.stride/.heartbeat-completed'))|$(Get-G38Files $g38D)|$(Wait-G38 1)")
+Reset-G34
+$g38D = New-G38Project 'j2'
+foreach ($g38F in @('.user-wait.4242.700.main', '.user-wait-on.4242.700', '.user-wait-lock.4242.700', '.user-wait-refused.4242.700', '.user-wait-child.x.out')) {
+    [IO.File]::WriteAllText((Join-Path $g38D ".stride/$g38F"), "permission`n")
+}
+$null = Invoke-G34Claim $g38D ($g34Resp.Replace('777', '778'))
+Assert-Eq "38j: the next claim starts with no wait open" '0' ([string]@(Get-ChildItem -Force -LiteralPath (Join-Path $g38D '.stride') -Filter '.user-wait*').Count)
+$null = Wait-G34 1
+
+# 38k: an older server.
+foreach ($g38S in @('422', '404')) {
+    Reset-G34 "$g38S 0"
+    $g38D = New-G38Project 'k'
+    $null = Invoke-G38Ask $g38D; $null = Wait-G38 1
+    $null = Invoke-G38End $g38D; $null = Invoke-G38Ask $g38D
+    Assert-Eq "38k: a refusal by an older server stops the waiting signal for that claim ($g38S)" 'started:permission|.user-wait-refused' "$(Wait-G38 1)|$(Get-G38Files $g38D)"
+    Reset-G34
+    Remove-Item -Force (Join-Path $g38D '.stride/.heartbeat-last') -ErrorAction SilentlyContinue
+    $null = Invoke-G38Raw $g38D 'heartbeat' ''
+    $null = Wait-G34 1 120
+    Assert-Eq "38k: heartbeats go on after an older server refused the waiting signal ($g38S)" 'True' ([string]([string](Get-G34Last).body).Contains('{"step":"heartbeat"}'))
+}
+Reset-G34
+$null = Invoke-G34Claim $g38D ($g34Resp.Replace('777', '778'))
+$null = Wait-G34 1; Reset-G34
+$null = Invoke-G38Ask $g38D
+Assert-Eq "38k: the claim after a refusal tries the waiting signal again" 'started:permission' (Wait-G38 1)
+
+# 38l: what is sent and stored.
+Reset-G34
+$g38D = New-G38Project 'l'
+$null = Invoke-G38Ask $g38D 'a1b2'; $null = Wait-G38 1
+Assert-Eq "38l: the request body holds only the fields the waiting signal page lists (start)" ('{"claim_id":777,"events":[{"step":"user_wait","state":"started","kind":"permission"}],' + $g34Client + '}') ([string](Get-G34Last).body)
+Assert-Eq "38l: to the task's route with the token from .stride_auth.md" "/api/tasks/4242/activity|Bearer $g34Token" "$((Get-G34Last).path)|$((Get-G34Last).auth)"
+$null = Invoke-G38End $g38D 'PreToolUse' 'a1b2'; $null = Wait-G38 2
+Assert-Eq "38l: the request body holds only the fields the waiting signal page lists (end)" ('{"claim_id":777,"events":[{"step":"user_wait","state":"finished"}],' + $g34Client + '}') ([string](Get-G34Last).body)
+Set-Content -LiteralPath $g34Ctl -Value '500 0' -NoNewline
+$null = Invoke-G38Question $g38D; $null = Wait-G38 3
+$g38All = (@(Get-G34Bodies) -join '|') + ((Get-ChildItem -Force -Recurse -File -LiteralPath (Join-Path $g38D '.stride') |
+            Where-Object { $_.Name -notlike '.outcomes-*' } | ForEach-Object { $_.Name + [IO.File]::ReadAllText($_.FullName) }) -join '|')
+Assert-Eq "38l: no prompt text, command or tool name reaches the body, the log or a file" 'True|False' (
+    "$($g38All.Contains('step=user_wait http=500'))|$($g38All -cmatch 'G38[A-Z]+SENTINEL|AskUserQuestion|g34_fake_tok')")
+
+# 38m: broken hook input.
+Reset-G34
+$g38D = New-G38Project 'm'
+$g38Bad = @('', 'not json', '<x/>', '{"notification_type":"permission_pro', '{}', '[1]', '7', 'null', '"permission_prompt"', '{"notification_type":7}', '{"tool_name":["ask_user"]}',
+    '{"notification_type":"permission_prompt","tool_name":"ask_user","agent_id":"../x"}', '{"notification_type":"permission_prompt","tool_name":"ask_user","agent_id":7}',
+    '{"notification_type":"permission_prompt","tool_name":"ask_user","agent_id":"ab\n"}', '{"notification_type":"permission_prompt","tool_name":"ask_user","agent_id":""}')
+foreach ($g38T in $g38Bad) {
+    $g38Got = (Invoke-G38Raw $g38D 'user-wait Notification' $g38T).Out + (Invoke-G38Raw $g38D 'user-wait PreToolUse' $g38T).Out
+    Assert-Eq "38m: empty, broken or incomplete hook input sends nothing and exits 0: '$g38T'" '0|0||' "$g38Got|$(Get-G38Files $g38D)"
+}
+[IO.File]::WriteAllText((Join-Path $g38D '.stride/.user-wait.4242.777.main'), "question`n1`n")
+$g38Got = ''
+foreach ($g38T in $g38Bad) { $g38Got += (Invoke-G38Raw $g38D 'user-wait-end PreToolUse' $g38T.Replace('"ask_user"', '"Bash"')).Out }
+Assert-Eq "38m: nor does it end a wait" (('0|' * $g38Bad.Count) + '|.user-wait.main|0') "$g38Got|$(Get-G38Files $g38D)|$(Get-G34Quiet)"
+Reset-G34
+
 Stop-Job $g34Job -ErrorAction SilentlyContinue
 Remove-Job $g34Job -Force -ErrorAction SilentlyContinue
 

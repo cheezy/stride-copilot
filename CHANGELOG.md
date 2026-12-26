@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **The waiting signal** (W3390, a port of stride W3378). While a task is claimed, the hooks tell Stride when Copilot CLI stops to ask you something and when it goes on, so the agent's card on `/agents` shows **Waiting for you**. New entries in `hooks/hooks.json` on `Notification`, and on `PreToolUse` for `ask_user`, start a wait; new entries on `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SubagentStop`, `UserPromptSubmit` and `SessionEnd` end it. They print nothing and exit 0, so Copilot's own prompt and your answer are unchanged.
+- **What is sent.** `POST /api/tasks/:id/activity` with `{"step":"user_wait","state":"started","kind":"permission"}` (or `"question"`), and `{"step":"user_wait","state":"finished"}` once the last open prompt is over. Never the prompt, the answer, a command or a tool's name. A server that does not know the signal answers `404` or `422`; the hooks then send no more of them for that claim, and the heartbeats go on.
+- **How to turn it off.** `STRIDE_LIVE_REPORTING=0`, or a `live_reporting: off` line in `.stride.md`, as for the heartbeat.
+- `docs/HOOK_RESEARCH.md` records what starts and ends a wait and what stays undetected, read in GitHub's hooks reference and the Copilot CLI changelog up to v1.0.129. Copilot CLI was not installed, so none of it was tried in a running session.
+
 ## [2.56.1] - 2026-12-24
 
 ### Fixed

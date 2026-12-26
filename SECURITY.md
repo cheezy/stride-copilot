@@ -1,6 +1,6 @@
 # Security Model
 
-This document describes what the **stride-copilot** plugin sends over the network for its claim heartbeat and session signal, for a reviewer deciding whether to install it. Every claim is backed by the plugin's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
+This document describes what the **stride-copilot** plugin sends over the network for its claim heartbeat, session signal, step events and waiting signal, for a reviewer deciding whether to install it. Every claim is backed by the plugin's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
 
 ## Trust boundary
 
@@ -43,6 +43,17 @@ While a task is claimed, the claim's and completion's Bash hooks, the `.stride.m
 - **Local files:** `.stride/.step-sent.*` and `.stride/.hook-attempt.*` (empty markers) and `.stride/.agent-step.*` (a start time). Log lines in `.stride/heartbeat.log` carry `step=<name>` and fixed fields only.
 - **What reaches the model:** only the fixed stop message after a 409. A step event never prints and never changes a hook's result.
 - **Opt-out:** the heartbeat's opt-outs turn it off too.
+
+## The waiting signal
+
+While a task is claimed, the hooks tell the server when Copilot asks the user something and when the agent goes on (W3390, a port of stride W3378).
+
+- **Request:** `POST /api/tasks/<id>/activity` with the heartbeat's headers, hosts, token handling and 2-second limit, and the body `{"claim_id":<n>,"events":[<event>],"client":{"plugin":"stride-copilot","version":"<v>"}}`. `<event>` is one of three fixed texts: `{"step":"user_wait","state":"started","kind":"permission"}`, the same with `"kind":"question"`, and `{"step":"user_wait","state":"finished"}`.
+- **What is read:** the event's name is a fixed word in `hooks/hooks.json`. From the hook input the script takes three fields, inside `jq` (the PowerShell twin's JSON parser): the notification's type and the tool's name, each only compared with fixed names, and the agent id, checked against `A-Z a-z 0-9 _ -` and at most 64 characters. The input also holds the command, the notification's message and the prompt; nothing of those leaves the parser. With no wait open an end hook leaves before it reads the input; the PowerShell twin takes it in and drops it unparsed.
+- **Never sent, logged or stored:** the prompt or question, the answer, the notification's message, the command, the tool's name and the session id. The agent id is only part of a local file name.
+- **Local files:** `.stride/.user-wait.<task>.<claim>.<agent>` (the kind and the time it opened), `.stride/.user-wait-on.<task>.<claim>` (the kind the server was told), `.stride/.user-wait-lock.<task>.<claim>` (a process number and a random value) and `.stride/.user-wait-refused.<task>.<claim>`; the PowerShell twin's child also leaves empty `.stride/.user-wait-child.*` output files. Completing the task removes the first two, and the next claim removes all of an older claim's. Log lines in `.stride/heartbeat.log` carry `step=user_wait` and fixed fields only.
+- **No decision:** the waiting commands print nothing and always exit 0, also on an error of their own, so they never approve, deny or change a request. `permissionRequest`, where an exit code can deny a request, is not registered.
+- **Opt-out:** `STRIDE_LIVE_REPORTING` and `live_reporting: off` turn it off too.
 
 ## Other network calls
 
