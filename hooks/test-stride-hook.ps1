@@ -76,6 +76,27 @@ function Invoke-HookScript {
     $tempInput = [System.IO.Path]::GetTempFileName()
     $tempOutput = [System.IO.Path]::GetTempFileName()
     $tempError = [System.IO.Path]::GetTempFileName()
+    # (D602) The hook takes the API address and token from .stride_auth.md only,
+    # never from the command. A case whose command spells out both gets a file
+    # holding the same two, unless its project already has one of its own.
+    if ($ProjectDir -and (Test-Path -LiteralPath $ProjectDir -PathType Container)) {
+        $authFile = Join-Path $ProjectDir '.stride_auth.md'
+        $authMark = '<!-- written by Invoke-HookScript -->'
+        if ((-not (Test-Path -LiteralPath $authFile) -or
+             [System.IO.File]::ReadAllText($authFile).StartsWith($authMark)) -and
+            $InputJson -match '(https?://[A-Za-z0-9._-]+(?::[0-9]+)?)/api/' ) {
+            $authUrl = $Matches[1]
+            if ($InputJson -match 'Bearer ([A-Za-z0-9._+/=-]+)') {
+                [System.IO.File]::WriteAllText($authFile, "$authMark`n- **API URL:** ``$authUrl```n- **API Token:** ``$($Matches[1])```n")
+                # Hidden from git, as a real project's is: an untracked file
+                # would count as the task's own change.
+                $exclude = Join-Path $ProjectDir '.git/info/exclude'
+                if (Test-Path -LiteralPath (Join-Path $ProjectDir '.git/info')) {
+                    Add-Content -LiteralPath $exclude -Value '.stride_auth.md'
+                }
+            }
+        }
+    }
     try {
         Set-Content -Path $tempInput -Value $InputJson -Encoding UTF8 -NoNewline
         $envArgs = @{}
@@ -848,7 +869,7 @@ echo "ran"
 Set-Content -Path (Join-Path $putSuccessProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"unified patch body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $putSuccessProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 # (W2994) A 2xx now deletes the snapshot, so the round-trip check below
 # compares against the bytes read BEFORE the upload.
 $putSuccessSnapB64 = [System.Convert]::ToBase64String(
@@ -963,7 +984,7 @@ echo "ran"
 Set-Content -Path (Join-Path $putFailProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $putFailProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
 $failCmd = 'curl -X PATCH http://127.0.0.1:1/api/tasks/99/complete -H "Authorization: Bearer tok"'
 $failJson = @{ tool_input = @{ command = $failCmd } } | ConvertTo-Json -Compress
@@ -992,7 +1013,7 @@ echo "ran"
 ```
 '@ -Encoding UTF8
 Set-Content -Path (Join-Path $noSnapProj '.stride-env-cache') `
-    -Value "TASK_ID=99" -Encoding UTF8
+    -Value "TASK_ID='99'" -Encoding UTF8
 $noSnapCmd = 'curl -X PATCH http://127.0.0.1:1/api/tasks/99/complete -H "Authorization: Bearer tok"'
 $noSnapJson = "{`"tool_input`":{`"command`":`"$noSnapCmd`"}}"
 $r = Invoke-HookScript -InputJson $noSnapJson -Phase 'pre' -ProjectDir $noSnapProj
@@ -1010,7 +1031,7 @@ echo "ran"
 Set-Content -Path (Join-Path $noTokProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $noTokProj '.stride-env-cache') `
-    -Value "TASK_ID=99" -Encoding UTF8
+    -Value "TASK_ID='99'" -Encoding UTF8
 $noTokCmd = 'curl -X PATCH http://stride.example.com/api/tasks/99/complete'
 $noTokJson = "{`"tool_input`":{`"command`":`"$noTokCmd`"}}"
 $r = Invoke-HookScript -InputJson $noTokJson -Phase 'pre' -ProjectDir $noTokProj
@@ -1031,7 +1052,7 @@ echo "ran"
 Set-Content -Path (Join-Path $noIdProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $noIdProj '.stride-env-cache') `
-    -Value "TASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_BASE_REF='abc'" -Encoding UTF8
 $noIdCmd = 'curl -X PATCH http://stride.example.com/api/tasks/99/complete -H "Authorization: Bearer tok"'
 $noIdJson = "{`"tool_input`":{`"command`":`"$noIdCmd`"}}"
 $r = Invoke-HookScript -InputJson $noIdJson -Phase 'pre' -ProjectDir $noIdProj
@@ -1052,7 +1073,7 @@ echo "ran"
 Set-Content -Path (Join-Path $exclProj '.stride-changed-files.json') `
     -Value '[{"path":".stride-diff-upload-state","diff":"state body"},{"path":"lib/foo.ex","diff":"real patch"},{"path":"sub/.stride-changed-files.json","diff":"user file"},{"path":".stride-changed-files.json","diff":"snapshot body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $exclProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
 $exclPort = 18882
 $exclFixture = Join-Path $TmpDir 'put-exclude-fixture.json'
@@ -1139,7 +1160,7 @@ Set-Content -Path (Join-Path $d127Proj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 # STALE env cache — a previous task's id.
 Set-Content -Path (Join-Path $d127Proj '.stride-env-cache') `
-    -Value "TASK_ID=111`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='111'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
 $d127Port = 18879
 $d127Fixture = Join-Path $TmpDir 'd127-fixture.json'
@@ -1219,7 +1240,7 @@ function New-SelfHealProject {
     Set-Content -Path (Join-Path $dir '.stride-changed-files.json') `
         -Value '[{"path":"foo.txt","diff":"unified patch body"}]' -Encoding UTF8
     Set-Content -Path (Join-Path $dir '.stride-env-cache') `
-        -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+        -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
     return $dir
 }
 
@@ -1557,7 +1578,7 @@ function New-GitRepo {
     & git -C $dir add tracked.txt 2>$null | Out-Null
     & git -C $dir commit -q -m 'v2' 2>$null | Out-Null
     $putBase = (& git -C $dir rev-parse 'HEAD~1' | Out-String).Trim()
-    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value "TASK_ID=42`nTASK_BASE_REF=$putBase" -Encoding UTF8
+    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value "TASK_ID='42'`nTASK_BASE_REF='$putBase'" -Encoding UTF8
     Set-Content -Path (Join-Path $dir '.stride.md') -Value @'
 ## before_doing
 ```bash
@@ -1613,7 +1634,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimC -Phase 'post' -ProjectDir $brC
     Assert-Exit "10c: garbage-stdout claim exits 0" 0 $r.ExitCode
     $cacheC = Get-Content -Raw -Path (Join-Path $brC '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10c: garbage stdout preserves the prior TASK_ID" "TASK_ID=42" $cacheC
+    Assert-Contains "10c: garbage stdout preserves the prior TASK_ID" "TASK_ID='42'" $cacheC
     Assert-Contains "10c: garbage stdout still refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headC'" $cacheC
     if (-not (Test-Path (Join-Path $brC '.stride-changed-files.json'))) {
         Write-Host "  PASS: 10c: base-ref-only refresh removes the stale snapshot" -ForegroundColor Green
@@ -1634,7 +1655,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimD -Phase 'post' -ProjectDir $brD
     Assert-Exit "10d: missing-persisted-file claim exits 0" 0 $r.ExitCode
     $cacheD = Get-Content -Raw -Path (Join-Path $brD '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10d: missing persisted file preserves the prior TASK_ID" "TASK_ID=42" $cacheD
+    Assert-Contains "10d: missing persisted file preserves the prior TASK_ID" "TASK_ID='42'" $cacheD
     Assert-Contains "10d: missing persisted file refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headD'" $cacheD
 
     # 10e: a non-claim post invocation (complete URL) leaves TASK_BASE_REF
@@ -1645,7 +1666,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimE -Phase 'post' -ProjectDir $brE
     Assert-Exit "10e: complete URL exits 0" 0 $r.ExitCode
     $cacheE = Get-Content -Raw -Path (Join-Path $brE '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10e: complete URL leaves TASK_BASE_REF at the prior base ref" "TASK_BASE_REF=$putBaseE" $cacheE
+    Assert-Contains "10e: complete URL leaves TASK_BASE_REF at the prior base ref" "TASK_BASE_REF='$putBaseE'" $cacheE
 
     # 10f: garbage stdout in a NON-git directory (rev-parse fails) never crashes
     # the hook and writes no cache.
@@ -1686,7 +1707,7 @@ echo "claimed"
     $r = Invoke-HookScript -InputJson $claimG -Phase 'post' -ProjectDir $brG
     Assert-Exit "10g: non-JSON-persisted-file claim exits 0" 0 $r.ExitCode
     $cacheG = Get-Content -Raw -Path (Join-Path $brG '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10g: non-JSON persisted file preserves the prior TASK_ID" "TASK_ID=42" $cacheG
+    Assert-Contains "10g: non-JSON persisted file preserves the prior TASK_ID" "TASK_ID='42'" $cacheG
     Assert-Contains "10g: non-JSON persisted file refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headG'" $cacheG
 
     # 10h: garbage stdout with NO pre-existing cache creates one containing only
@@ -1969,7 +1990,7 @@ echo "ran"
 Set-Content -Path (Join-Path $blFiltProj '.stride-changed-files.json') `
     -Value '[{"path":"pre_unchanged.txt","diff":"d1"},{"path":"pre_modified.txt","diff":"d2"},{"path":"task_new.txt","diff":"d3"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $blFiltProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc`nTASK_DIRTY_BASELINE=$blFiltB64" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'`nTASK_DIRTY_BASELINE='$blFiltB64'" -Encoding UTF8
 
 $blPort = 18884
 $blFixture = Join-Path $TmpDir 'baseline-put-fixture.json'
@@ -2084,7 +2105,7 @@ function New-D119Project {
 echo "after_goal_ran for $GOAL_IDENTIFIER"
 ```
 '@ -Encoding UTF8
-    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value 'TASK_ID=42' -Encoding UTF8
+    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value "TASK_ID='42'" -Encoding UTF8
     return $dir
 }
 
@@ -2306,7 +2327,7 @@ Set-Content -Path (Join-Path $w16dProj '.stride.md') -Value @'
 echo "after_goal_ran"
 ```
 '@ -Encoding UTF8
-Set-Content -Path (Join-Path $w16dProj '.stride-env-cache') -Value 'TASK_ID=99' -Encoding UTF8
+Set-Content -Path (Join-Path $w16dProj '.stride-env-cache') -Value "TASK_ID='99'" -Encoding UTF8
 $w16dInput = @{
     tool_input    = @{ command = 'curl -X PATCH http://localhost:19099/api/tasks/99/complete -H "Authorization: Bearer tok"' }
     tool_response = @{ stdout = '{"data":{"id":99},"hoo' }
@@ -2369,7 +2390,7 @@ git pull -q origin main
 '@ -Encoding UTF8
     # Stale cache from a "previous session" — must be fully replaced.
     Set-Content -Path (Join-Path $cloneA '.stride-env-cache') `
-        -Value "TASK_ID=OLD1`nTASK_BASE_REF=1111111111111111111111111111111111111111" -Encoding UTF8
+        -Value "TASK_ID='OLD1'`nTASK_BASE_REF='1111111111111111111111111111111111111111'" -Encoding UTF8
     $d142Claim = @{
         tool_input = @{ command = 'curl -X POST https://stride.example.com/api/tasks/claim' }
         tool_response = @{ stdout = '{"data":{"id":142,"identifier":"D142","title":"Cross clone","status":"in_progress","complexity":"medium","priority":"high"}}'; stderr = ''; interrupted = $false }
@@ -2405,7 +2426,7 @@ git pull -q origin main
     Set-Content -Path (Join-Path $crProj '.stride-changed-files.json') `
         -Value '[{"path":"tracked.txt","diff":"task work"}]' -Encoding UTF8
     Set-Content -Path (Join-Path $crProj '.stride-env-cache') `
-        -Value "TASK_ID=99`nTASK_BASE_REF=$crBase`nTASK_DIRTY_BASELINE=$crBlB64" -Encoding UTF8
+        -Value "TASK_ID='99'`nTASK_BASE_REF='$crBase'`nTASK_DIRTY_BASELINE='$crBlB64'" -Encoding UTF8
     Set-Content -Path (Join-Path $crProj '.stride.md') -Value @'
 ## after_doing
 ```bash
@@ -2672,7 +2693,7 @@ Assert-Eq "18k: no temp file survives a successful write" "0" ([string]$g18kTemp
 $g18kSrc = Get-Content -LiteralPath $HookScript -Raw
 $g18kBody = ''
 if ($g18kSrc -cmatch '(?s)function Write-LoopState \{.*?\n\}') { $g18kBody = $Matches[0] }
-Assert-Contains "18k: the writer renames a staged temp into place" 'Move-Item' $g18kBody
+Assert-Contains "18k: the writer renames a staged temp into place" 'Move-StrideStateFile' $g18kBody
 Assert-Contains "18k: the writer emits UTF-8 without BOM via WriteAllText" 'WriteAllText' $g18kBody
 Assert-NotContains "18k: the writer never uses Set-Content (ANSI + CRLF on 5.1)" 'Set-Content' $g18kBody
 
@@ -3179,11 +3200,11 @@ try {
         # loopback, and asserted to permit BEFORE any request is attempted.
         $d = New-G19Project 'ad' -Url 'http://evil.example.com'; Set-G19State -Dir $d -Ident 'W2147' -NeedsReview $false
         $r = Invoke-G19Gate -Cwd $d
-        Assert-Contains "19ad: cleartext http to a non-loopback host is refused" 'cleartext http to the non-loopback host evil.example.com' $r.Stderr
+        Assert-Contains "19ad: cleartext http to a non-loopback host is refused" 'no API URL or token could be resolved' $r.Stderr
         # A name that merely STARTS with 127. is an ordinary public domain.
         $d = New-G19Project 'ad2' -Url 'http://127.0.0.1.evil.example.com'; Set-G19State -Dir $d -Ident 'W2147' -NeedsReview $false
         $r = Invoke-G19Gate -Cwd $d
-        Assert-Contains "19ad: a 127-prefixed NAME is not loopback" 'cleartext http to the non-loopback host' $r.Stderr
+        Assert-Contains "19ad: a 127-prefixed NAME is not loopback" 'no API URL or token could be resolved' $r.Stderr
         # An unrecognised scheme
         $d = New-G19Project 'ad3' -Url 'ftp://api.example.invalid'; Set-G19State -Dir $d -Ident 'W2147' -NeedsReview $false
         $r = Invoke-G19Gate -Cwd $d
@@ -5719,7 +5740,7 @@ $g30State = '.stride-diff-upload-state'
 
 # 47a: after_doing with TASK_NEEDS_REVIEW=false sends nothing. The URL is
 # unreachable, so any attempted PUT would still write a 000 state record.
-$g30A = New-G30Project -Name 'g30-false-after-doing' -Cache "TASK_ID=99`nTASK_NEEDS_REVIEW=false`nTASK_BASE_REF=abc"
+$g30A = New-G30Project -Name 'g30-false-after-doing' -Cache "TASK_ID='99'`nTASK_NEEDS_REVIEW='false'`nTASK_BASE_REF='abc'"
 $r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g30A
 Assert-Exit "47a: after_doing exits 0" 0 $r.ExitCode
 Assert-Eq "47a: hook test: no upload when TASK_NEEDS_REVIEW=false (no state record)" $false (Test-Path (Join-Path $g30A $g30State))
@@ -5727,7 +5748,7 @@ Assert-Eq "47a: the snapshot on disk is removed" $false (Test-Path (Join-Path $g
 
 # 47b: the before_review self-heal does not send it either, with no state on
 # record (which would otherwise read as a failed upload).
-$g30B = New-G30Project -Name 'g30-false-self-heal' -Cache "TASK_ID=99`nTASK_NEEDS_REVIEW='false'`nTASK_BASE_REF=abc"
+$g30B = New-G30Project -Name 'g30-false-self-heal' -Cache "TASK_ID='99'`nTASK_NEEDS_REVIEW='false'`nTASK_BASE_REF='abc'"
 $r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'post' -ProjectDir $g30B
 Assert-Exit "47b: before_review exits 0" 0 $r.ExitCode
 Assert-Eq "47b: hook test: no upload when TASK_NEEDS_REVIEW=false (self-heal)" $false (Test-Path (Join-Path $g30B $g30State))
@@ -5735,8 +5756,8 @@ Assert-Eq "47b: hook test: no upload when TASK_NEEDS_REVIEW=false (self-heal)" $
 # 47c/47d: TASK_NEEDS_REVIEW=true and an ABSENT flag both upload; the 2xx removes
 # the snapshot and the wire body is the same base64 envelope as before.
 $g30Port = 18960
-foreach ($g30Case in @(@{ Label = 'true'; Cache = "TASK_ID=99`nTASK_NEEDS_REVIEW=true`nTASK_BASE_REF=abc" },
-                       @{ Label = 'absent'; Cache = "TASK_ID=99`nTASK_BASE_REF=abc" })) {
+foreach ($g30Case in @(@{ Label = 'true'; Cache = "TASK_ID='99'`nTASK_NEEDS_REVIEW='true'`nTASK_BASE_REF='abc'" },
+                       @{ Label = 'absent'; Cache = "TASK_ID='99'`nTASK_BASE_REF='abc'" })) {
     $g30Port++
     $g30Lbl = if ($g30Case.Label -eq 'true') { 'c' } else { 'd' }
     $g30C = New-G30Project -Name "g30-upload-$($g30Case.Label)" -Cache $g30Case.Cache
@@ -5763,13 +5784,13 @@ foreach ($g30Case in @(@{ Label = 'true'; Cache = "TASK_ID=99`nTASK_NEEDS_REVIEW
 }
 
 # 47f: a failed upload (unreachable, 000) keeps the snapshot for the retry.
-$g30D = New-G30Project -Name 'g30-failure' -Cache "TASK_ID=99`nTASK_NEEDS_REVIEW=true`nTASK_BASE_REF=abc"
+$g30D = New-G30Project -Name 'g30-failure' -Cache "TASK_ID='99'`nTASK_NEEDS_REVIEW='true'`nTASK_BASE_REF='abc'"
 $r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g30D
 Assert-Eq "47f: hook test: snapshot kept after failure" $true (Test-Path (Join-Path $g30D $g30Snap))
 Assert-Contains "47f: the failure is recorded for the self-heal" "http_code=000" (Get-Content -Raw -Path (Join-Path $g30D $g30State) -ErrorAction SilentlyContinue)
 
 # 47g: a "false" cached for ANOTHER task never silences this one's upload.
-$g30E = New-G30Project -Name 'g30-other-task' -Cache "TASK_ID=41`nTASK_NEEDS_REVIEW=false`nTASK_BASE_REF=abc"
+$g30E = New-G30Project -Name 'g30-other-task' -Cache "TASK_ID='41'`nTASK_NEEDS_REVIEW='false'`nTASK_BASE_REF='abc'"
 $r = Invoke-HookScript -InputJson $shUnreachableJson -Phase 'pre' -ProjectDir $g30E
 Assert-Contains "47g: another task's false flag does not skip this upload" "task_id=99" (Get-Content -Raw -Path (Join-Path $g30E $g30State) -ErrorAction SilentlyContinue)
 Assert-Eq "47g: and the snapshot is kept for the retry" $true (Test-Path (Join-Path $g30E $g30Snap))
@@ -5810,7 +5831,7 @@ if (-not $g30Fn) {
 # 47j: a TASK_NEEDS_REVIEW=false inherited from the parent process, with no
 # flag line in the cache, never silences the upload (unreachable URL, so the
 # attempted PUT writes a 000 state record for task 99).
-$g30J = New-G30Project -Name 'g30-inherited' -Cache "TASK_BASE_REF=abc"
+$g30J = New-G30Project -Name 'g30-inherited' -Cache "TASK_BASE_REF='abc'"
 $g30SavedId = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process')
 $g30SavedNr = [System.Environment]::GetEnvironmentVariable('TASK_NEEDS_REVIEW', 'Process')
 try {
@@ -5874,6 +5895,9 @@ foreach ($g31Name in @('ConvertTo-ShSingleQuoted', 'ConvertTo-FlatEnvValue', 'Co
     $g31Fn = $g31Ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $g31Name }, $true)
     if ($g31Fn) { . ([scriptblock]::Create($g31Fn.Extent.Text)) } else { $g31Missing += $g31Name }
 }
+# (D602) The names Get-EnvCacheRecords takes, from the hook itself.
+$g31Keys = $g31Ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:StrideCacheKeys' }, $true)
+if ($g31Keys) { . ([scriptblock]::Create($g31Keys.Extent.Text)) } else { $g31Missing += 'StrideCacheKeys' }
 $g31Bash = Get-Command bash -ErrorAction SilentlyContinue
 if ($g31Missing.Count -gt 0) {
     Write-Host "  FAIL: 48-harness: helpers not found in the hook: $($g31Missing -join ', ')" -ForegroundColor Red
@@ -5906,11 +5930,11 @@ if ($g31Missing.Count -gt 0) {
     Assert-Eq "48l: a multi-line quoted value is one record" 'TASK_TITLE,TASK_NEEDS_REVIEW' (($g31Recs | ForEach-Object { $_.Key }) -join ',')
     Assert-Eq "48l: the multi-line value unquotes exactly" "line one`nPATH=/evil`nTASK_NEEDS_REVIEW='false'`nx'y" $g31Recs[0].Value
     Assert-Eq "48l: the record after it still loads" 'true' $g31Recs[1].Value
-    $g31Legacy = @(Get-EnvCacheRecords -Lines @("TASK_TITLE='Don't stop'", "TASK_NEEDS_REVIEW='false'", "TASK_ID=42"))
-    Assert-Eq "48l: a legacy unescaped apostrophe line swallows nothing after it" 'TASK_TITLE,TASK_NEEDS_REVIEW,TASK_ID' (($g31Legacy | ForEach-Object { $_.Key }) -join ',')
-    Assert-Eq "48l: and the line after it unquotes" 'false' $g31Legacy[1].Value
-    $g31BadKey = @(Get-EnvCacheRecords -Lines @("BAD KEY='x'", "  TASK_ID='7'  "))
-    Assert-Eq "48l: a key that is not a variable name is skipped; padding is trimmed" 'TASK_ID=7' (($g31BadKey | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',')
+    # (D602) Only a known name with one complete quoted value is taken.
+    $g31Bare = @(Get-EnvCacheRecords -Lines @("TASK_ID=42", "TASK_NEEDS_REVIEW='false'"))
+    Assert-Eq "48l: a value without quotes is not taken, and the line after it is" 'TASK_NEEDS_REVIEW=false' (($g31Bare | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',')
+    $g31BadKey = @(Get-EnvCacheRecords -Lines @("BAD KEY='x'", "TASK_ID='7'"))
+    Assert-Eq "48l: a key that is not a variable name is skipped" 'TASK_ID=7' (($g31BadKey | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ',')
 
     if (-not $g31Bash) {
         Write-Host "  SKIP: bash not available — the cross-twin checks require it" -ForegroundColor Yellow
@@ -5961,7 +5985,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue) -or -not $g31Bash) {
 
     # 48k: Cross-twin parity, loader: a cache in the bash twin's format (an
     # apostrophe title, quoted flag and base) reaches a section as bare values,
-    # and a legacy bare cache still loads. The section runs in bash and only
+    # and a cache with bare values loads nothing (D602). The section runs in bash and only
     # prints the environment the loader set, so this is the loader alone.
     foreach ($g31Case in @('quoted', 'legacy', 'multiline')) {
         $g31Dir = Join-Path $TmpDir "g31-load-$g31Case"
@@ -5985,7 +6009,7 @@ printf '[%s][%s][%s]' "$TASK_TITLE" "$TASK_NEEDS_REVIEW" "$TASK_BASE_REF" > load
         $g31Want = switch ($g31Case) {
             'quoted' { "[Don't lose it][true][abc]" }
             'multiline' { "[one`nTASK_BASE_REF=evil`ntwo][true][abc]" }
-            default { '[Legacy title][true][abc]' }
+            default { '[][][]' }
         }
         Assert-Eq "48k: the loader hands a section exact values ($g31Case cache)" $g31Want (Get-Content -Raw -Path (Join-Path $g31Dir 'loaded.out') -ErrorAction SilentlyContinue)
     }

@@ -1,6 +1,6 @@
 # Security Model
 
-This document describes what the **stride-copilot** plugin sends over the network for its claim heartbeat, session signal, step events and waiting signal, for a reviewer deciding whether to install it. Every claim is backed by the plugin's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
+This document describes what the **stride-copilot** plugin sends over the network, and how it treats the files of a project folder, for a reviewer deciding whether to install it. Every claim is backed by the plugin's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
 
 ## Trust boundary
 
@@ -37,7 +37,7 @@ While no task is claimed, the same `heartbeat` and `heartbeat-post` phases, and 
 While a task is claimed, the claim's and completion's Bash hooks, the `.stride.md` section runner and the `step` command the workflow skills run each post step events (W3332 and W3283, a port of stride W3273, W3274 and W3280).
 
 - **Request:** `POST /api/tasks/<id>/activity` with the heartbeat's headers, hosts, token handling and limits (plain http only to a loopback API), and the body `{"claim_id":<n>,"events":[...],"client":{"plugin":"stride-copilot","version":"<v>"}}`. The events are `claim` `finished`; `complete` `started` with `skipped` events for the steps the completion's `workflow_steps` marks as not dispatched; `explorer`, `planner` and `reviewer` `started` and `finished`; and `after_doing` and `before_review` outcomes (`started`, `finished` or `failed`, with `attempt`, `duration_ms` and `reason_code` `timed_out`). No `agent_name` is sent.
-- **Free text is two things only.** A skipped step's `reason`, read from `.stride/.outcomes-<IDENTIFIER>.json` (never through a symlink), and a failed hook's `failed_command`, each cut to 200 characters. **The failing command line can hold a secret**: it is sent as written in `.stride.md` and redacted by the server, which can only remove what it recognises. Keep secrets out of hook command lines.
+- **Free text is two things only.** A skipped step's `reason`, read from `.stride/.outcomes-<IDENTIFIER>.json` (never through a symlink), and a failed hook's `failed_command`, each ending at its last whole word within 200 characters, and left out when none fits, since half a secret would pass the server's redaction. **The failing command line can hold a secret**: it is sent as written in `.stride.md` and redacted by the server, which can only remove what it recognises. Keep secrets out of hook command lines.
 - **The body never reaches a command line.** It goes to curl from a `0600` file under `.stride/` that is removed after the post; a command line reaches `jq` on stdin; the PowerShell twin's background posts rebuild fixed events in a child process from checked values.
 - **Never sent:** the completion command, the tool input, hook output, task text other than those skip reasons, file contents or diffs. No subagent prompt is read: the port registers no subagent hook, and the `step` command takes two fixed words.
 - **Local files:** `.stride/.step-sent.*` and `.stride/.hook-attempt.*` (empty markers) and `.stride/.agent-step.*` (a start time). Log lines in `.stride/heartbeat.log` carry `step=<name>` and fixed fields only.
@@ -57,4 +57,29 @@ While a task is claimed, the hooks tell the server when Copilot asks the user so
 
 ## Other network calls
 
-The claim's attachment download, the changed-files upload, the Stop gate and the continuous-mode wait script also call the same API URL; the README describes each. Not all of them keep the token off the command line yet: the changed-files upload and the `after_goal_status` check in `hooks/stride-hook.sh`, and the Stop gate in `hooks/stride-stop-gate.sh`, pass it as a curl `-H` argument, so it is visible in the process list while that bounded call runs.
+| Request | When | What it sends |
+|---------|------|---------------|
+| `PUT /api/tasks/{id}/changed_files` | before and after the `after_doing` section, and once more if that upload failed | the task's per-file diff |
+| `GET /api/tasks/{id}/attachments/{id}` | after a claim that lists attachments | nothing |
+| `GET /api/tasks/{id}/after_goal_status` | after a completion or review whose reply was cut short | nothing |
+| `GET /api/tasks/{id}` and `GET /api/tasks/next` | when the agent stops, and in `stride-wait`, the wait for new work or a review | the identifiers to leave out, in the address |
+| `GET` of the `stride-copilot-marketplace` catalog on GitHub | once when the agent starts working on tasks (`check-plugin-current`) | nothing, and **no token** |
+
+## Rules for every request with the token
+
+- **The address and the token come from `.stride_auth.md` together.** If either is missing, or holds a character that does not belong in it, nothing is sent. Neither is taken from the text of a command the agent runs or from an environment variable.
+- **The address must be `https`.** Plain `http` is accepted only for `localhost` and `127.0.0.1`, spelled exactly so, and such a request does not go through a proxy set in your environment.
+- **The hooks and scripts never put the token or the diff in curl's arguments**, which other programs on the computer can read. (The `curl` commands the skills give the agent do hold the token.) Their curl gets the token on standard input, and the diff from a temporary file only you can read. It is deleted after the request, or when the hook is interrupted; only a hook killed outright can leave it behind. PowerShell passes both inside its own process.
+- **Your curl settings file is ignored** (`curl -q`), and every request has a time limit.
+- **Redirects are not followed**, so the token cannot be carried to another server.
+- **A file named `.stride_auth.md` is never in the uploaded diff**, in any folder and in any letter case, whether or not git tracks or ignores it. A submodule appears only as its commit. A file that `.stride_auth.md` links to is left out as well. A copy under another name is an ordinary file, so keep such copies out of the project.
+
+## Project folders made by someone else
+
+The hooks run in every project you open, on every tool call, so the files in a project folder are not trusted.
+
+- **No write follows a link.** The hooks and scripts write their state files (in `.stride/`, plus `.stride-env-cache`, `.stride-changed-files.json` and `.stride-diff-upload-state`) to a temporary file and rename it into place, or create them only where nothing exists. A link in the place of one is replaced, or taken as an existing marker, and what it points at is left alone. The stop check allows the stop when its count is a link. `heartbeat.log` and the skip list are appended to only while they are regular files.
+- **The agent's own commands** write a few files in `.stride/` as the skills say, with a plain `>` or `tee`. Before every Bash command the hook removes the links in `.stride/`, whatever their names, and those one folder down. A download into `.stride/attachments/` through a link is refused instead.
+- **A `.stride` that is a link is not used.** The hooks write, delete and send nothing on the strength of it, and the claim says so on standard error. The workflow stops at its first step and asks you to make it a real folder. Your `.stride.md` commands still run.
+- **`.stride-env-cache` is data.** Only the names the plugin itself writes are taken, each with one complete quoted value, and no part of the file is run. A file that ends inside a quote loads nothing. A base commit from it that `git` could read as an option is not used.
+- **Your `.stride.md` is still yours to read first.** Its commands run when you claim and complete tasks, so review it in a project you did not write.

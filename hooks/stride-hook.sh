@@ -28,6 +28,87 @@ RESPONSE_FILE="$PROJECT_DIR/.stride/.last-api-response.json"
 # agent-written marker is exactly as skippable as the instruction it replaces.
 LOOP_STATE_FILE="$PROJECT_DIR/.stride/.loop-state.json"
 
+# (D602) The claim's cache text while .stride is not used and none is written.
+STRIDE_CLAIM_CACHE=""
+
+# (D602) A project folder can hold files someone else made, so no write to the
+# plugin's state may follow a link out of it. Every state file in .stride and in
+# the project folder is written through these helpers.
+
+# True while .stride may be used: a real directory, or absent. A link, or
+# anything else of that name, is never used, and nothing is then recorded.
+stride_dir_ok() {
+  [ ! -L "$PROJECT_DIR/.stride" ] || return 1
+  [ ! -e "$PROJECT_DIR/.stride" ] || [ -d "$PROJECT_DIR/.stride" ]
+}
+
+stride_dir_make() {
+  stride_dir_ok && mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null
+}
+
+# Renames the finished temporary file $1 onto the state file $2. A link at $2 is
+# removed first: mv replaces a link to a file, but moves INTO a linked
+# directory. On failure (a directory at $2, say) $1 is removed.
+stride_state_commit() {
+  [ -L "$2" ] && rm -f "$2" 2>/dev/null
+  if [ ! -L "$2" ] && [ ! -d "$2" ] && mv -f "$1" "$2" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$1" 2>/dev/null
+  return 1
+}
+
+# Writes stdin to the state file $1 through a temporary file and a rename.
+stride_state_write() {
+  local _sw_tmp
+  if ! stride_dir_make || ! _sw_tmp=$(mktemp "$PROJECT_DIR/.stride/state.XXXXXX" 2>/dev/null); then
+    cat > /dev/null 2>&1
+    return 1
+  fi
+  if ! cat > "$_sw_tmp" 2>/dev/null; then
+    rm -f "$_sw_tmp" 2>/dev/null
+    return 1
+  fi
+  stride_state_commit "$_sw_tmp" "$1"
+}
+
+# Appends stdin to the state file $1 only while it is a regular file; anything
+# else is replaced, never written through.
+stride_state_append() {
+  if stride_dir_ok && [ -f "$1" ] && [ ! -L "$1" ]; then
+    cat >> "$1" 2>/dev/null
+  else
+    stride_state_write "$1"
+  fi
+}
+
+# The skills' own commands write files in .stride with a plain > or tee, which
+# would follow a link. So the hook removes the links in it before every Bash
+# command, whatever their names, and those one folder down. Real files stay.
+# attachments is left alone: a download through a link there is refused below.
+stride_agent_links_clear() {
+  stride_dir_ok && [ -d "$PROJECT_DIR/.stride" ] || return 0
+  find "$PROJECT_DIR/.stride/" -maxdepth 2 \
+    \( -path '*/.stride/attachments' -o -path '*/.stride//attachments' \) -prune \
+    -o -type l -exec rm -f {} + > /dev/null 2>&1 || :
+  return 0
+}
+if [ "$PHASE" = "pre" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  stride_agent_links_clear
+fi
+# A cache that is a link would be read through it, and the text of the file it
+# points at, such as the credentials, copied into the project.
+if [ "$PHASE" = "pre" ] || [ "$PHASE" = "post" ]; then
+  if [ -L "$ENV_CACHE" ]; then rm -f "$ENV_CACHE" 2>/dev/null || :; fi
+fi
+
+# The two state paths kept in variables name nothing at all while .stride is not
+# used: below a file, no path can exist.
+if ! stride_dir_ok; then
+  RESPONSE_FILE=/dev/null/.stride
+  LOOP_STATE_FILE=/dev/null/.stride
+fi
+
 # --- Platform detection: delegate to PowerShell on native Windows ---
 # Git Bash (OSTYPE=msys*) and WSL have full bash — run directly.
 # Native Windows without bash (COMSPEC set, no OSTYPE) → delegate to .ps1
@@ -106,6 +187,10 @@ fi
 # step event may carry: the server's WorkflowSteps.skip_reason_codes/0. stride
 # defines it outside the heartbeat block, so it is defined here, just above it.
 STRIDE_STEP_REASON_CODES='["decision_matrix_skip","ran_inline","hook_body_empty","subsumed_by_task_spec","folded_into_prior_step","matrix_deviation"]'
+# (D602) At most 200 code points, cut back to the end of the last whole word (a
+# run with no space, tab, CR or LF): half a secret would pass the server's
+# redaction. Empty when the first word is longer than that.
+STRIDE_JQ_WORD_CUT='def word_cut: if length > 200 then (if (.[200:201] | test("^[ \t\r\n]")) then .[0:200] else (.[0:200] | sub("[^ \t\r\n]+$"; "")) end | sub("[ \t\r\n]+$"; "")) else . end;'
 
 # (W3283) The task a completion command names, resolved by
 # copilot_complete_route; stride fills the same two from its route parser.
@@ -261,13 +346,23 @@ stride_heartbeat_body() {
   printf '%s}' "$_body"
 }
 
+# (D602) curl's options that keep a request to this computer out of a proxy,
+# for an http address only: the resolvers let http through for this computer
+# alone, and --noproxy would replace the user's own no_proxy list for https.
+# Used unquoted, so that it adds two arguments or none.
+stride_no_proxy() {
+  case "$1" in http://*) printf '%s' '--noproxy localhost,127.0.0.1' ;; esac
+}
+
 # The production API URL and token from .stride_auth.md, and nothing else: no
-# fallback to the tool input, which this path never reads. Each is validated so
-# a CR or LF can never reach a header.
+# fallback to the tool input, whose text a project can shape. Every request
+# this script makes takes them from here (D602), and a caller that gets an
+# empty URL or token sends nothing. Each is validated so a CR or LF can never
+# reach a header.
 stride_heartbeat_auth_url() {
   local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
   [ -f "$_auth" ] || return 0
-  _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1)
+  _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE '`https?://[^`]*|https?://[^`<>)"[:space:]]+' | head -n 1 | tr -d '`')
   _url=${_url%/}
   printf '%s' "$_url" | grep -qE '^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._/-]*)?$' || return 0
   # Plain http only to a loopback API: the token rides in every heartbeat, so
@@ -298,15 +393,16 @@ stride_heartbeat_auth_token() {
 stride_heartbeat_log() {
   local _dir="$PROJECT_DIR/.stride" _log _size
   _log="$_dir/heartbeat.log"
-  mkdir -p "$_dir" 2>/dev/null || return 0
+  stride_dir_make || return 0
   if [ -f "$_log" ]; then
     _size=$(wc -c < "$_log" 2>/dev/null | tr -d ' ')
     case "$_size" in
       '' | *[!0-9]*) : ;;
-      *) [ "$_size" -gt 65536 ] && mv -f "$_log" "$_log.1" 2>/dev/null ;;
+      *) [ "$_size" -gt 65536 ] && stride_state_commit "$_log" "$_log.1" ;;
     esac
   fi
-  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$1" >> "$_log" 2>/dev/null || :
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$1" \
+    | stride_state_append "$_log" || :
 }
 
 # (W3189) True for the 409 codes that mean this agent no longer holds the
@@ -321,13 +417,7 @@ stride_heartbeat_stop_code_notifies() {
 # (W3189) Leaves .stride/.heartbeat-notice holding "tid:cid code", written to a
 # temp file and moved so a reader never sees half a line.
 stride_heartbeat_record_notice() {
-  local _dir="$PROJECT_DIR/.stride" _tmp
-  _tmp=$(mktemp "$_dir/.heartbeat-notice.XXXXXX" 2>/dev/null) || return 0
-  if printf '%s:%s %s\n' "$1" "$2" "$3" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_dir/.heartbeat-notice" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
-  else
-    rm -f "$_tmp" 2>/dev/null
-  fi
+  printf '%s:%s %s\n' "$1" "$2" "$3" | stride_state_write "$PROJECT_DIR/.stride/.heartbeat-notice" || :
   return 0
 }
 
@@ -349,7 +439,9 @@ stride_heartbeat_deliver_notice() {
   local _dir="$PROJECT_DIR/.stride" _notice _taken _line="" _pair _out _tid _rest _cid
   _notice="$_dir/.heartbeat-notice"
   [ -f "$_notice" ] || return 0
+  stride_dir_ok || return 0
   _taken="$_dir/.heartbeat-notice-taken.$$"
+  [ ! -e "$_taken" ] && [ ! -L "$_taken" ] || return 0
   mv "$_notice" "$_taken" 2>/dev/null || return 0
   { IFS= read -r _line < "$_taken"; } 2>/dev/null || :
   rm -f "$_taken" 2>/dev/null
@@ -404,7 +496,7 @@ stride_heartbeat_send() {
   # local user listing processes for as long as the post runs.
   _bodyf=$(umask 077 && mktemp "$_dir/.heartbeat-body.XXXXXX" 2>/dev/null) || { rm -f "$_resp"; return 0; }
   printf '%s' "$_body" > "$_bodyf" 2>/dev/null || { rm -f "$_resp" "$_bodyf"; return 0; }
-  _w=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
+  _w=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff $(stride_no_proxy "$_url") --proto '=http,https' \
     --connect-timeout "$_max" --max-time "$_max" -X POST -A "$STRIDE_HEARTBEAT_UA" \
     -H 'Content-Type: application/json' -H @- --data-binary "@$_bodyf" \
     -o "$_resp" -w '%{http_code} %{time_total}' "$_url/api/tasks/$_tid/activity" 2>/dev/null)
@@ -436,7 +528,7 @@ stride_heartbeat_send() {
     404)
       # An older server has no activity route: say so once, not every minute.
       if [ ! -f "$_dir/.heartbeat-404" ]; then
-        : > "$_dir/.heartbeat-404" 2>/dev/null
+        stride_state_write "$_dir/.heartbeat-404" < /dev/null || :
         stride_heartbeat_log "$_who http=404 error=${_err:-not_found} (logged once)"
       fi
       ;;
@@ -447,7 +539,7 @@ stride_heartbeat_send() {
       # PostToolUse heartbeat hands to the agent as its stop message.
       [ "$_notice" != "nonotice" ] && stride_heartbeat_stop_code_notifies "$_err" \
         && stride_heartbeat_record_notice "$_tid" "$_cid" "$_err"
-      printf '%s:%s\n' "$_tid" "$_cid" > "$_dir/.heartbeat-stopped" 2>/dev/null
+      printf '%s:%s\n' "$_tid" "$_cid" | stride_state_write "$_dir/.heartbeat-stopped" || :
       stride_heartbeat_log "$_who http=409 error=${_err:-conflict} stopped"
       ;;
     *)
@@ -528,7 +620,7 @@ stride_session_signal_send() {
   local _dir="$PROJECT_DIR/.stride" _resp _code _rc _err
   command -v curl > /dev/null 2>&1 || { stride_heartbeat_log "signal error=curl_missing"; return 0; }
   _resp=$(umask 077 && mktemp "$_dir/.heartbeat-resp.XXXXXX" 2>/dev/null) || return 0
-  _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff --proto '=http,https' \
+  _code=$(printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -sS --globoff $(stride_no_proxy "$_url") --proto '=http,https' \
     --connect-timeout 2 --max-time 2 -X POST -A "$STRIDE_HEARTBEAT_UA" \
     -H 'Content-Type: application/json' -H @- --data-binary "$_body" \
     -o "$_resp" -w '%{http_code}' "$_url/api/agent_sessions/signal" 2>/dev/null)
@@ -565,9 +657,9 @@ stride_session_signal_send() {
 # Fails (1) when it cannot, so the caller sends nothing.
 stride_heartbeat_stamp() {
   local _tmp
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 1
+  stride_dir_make || return 1
   _tmp=$(mktemp "$1.XXXXXX" 2>/dev/null) || return 1
-  if ! printf '%s\n' "$2" > "$_tmp" 2>/dev/null || ! mv -f "$_tmp" "$1" 2>/dev/null; then
+  if ! printf '%s\n' "$2" > "$_tmp" 2>/dev/null || ! stride_state_commit "$_tmp" "$1"; then
     rm -f "$_tmp" 2>/dev/null
     return 1
   fi
@@ -632,14 +724,14 @@ STRIDE_STEP_EVENT_NAMES='["explorer","planner","implementation","reviewer"]'
 # dispatched false whose name is an accepted step, in payload order, at most
 # 19 (with complete started a request holds at most 20). Keys in a fixed order:
 # step, state, reason_code (only one of the six codes), reason (only a string,
-# cut to 200 code points, as the server counts; jq slices a string by code
-# point whatever the locale). jq's escaping is the canon the PowerShell twin
+# cut by word_cut at 200 code points, as the server counts; jq slices a string by
+# code point whatever the locale; left out when no whole word fits). jq's escaping is the canon the PowerShell twin
 # writes by hand. A payload that is not valid UTF-8 is outside the canon: jq
 # replaces its bad bytes with U+FFFD, which the twin need not match.
 stride_step_skipped_events() {
   [ -n "${1:-}" ] && [ -f "$1" ] || return 0
   [ "${HAS_JQ:-false}" = "true" ] || command -v jq > /dev/null 2>&1 || return 0
-  jq -r --argjson names "$STRIDE_STEP_EVENT_NAMES" --argjson codes "$STRIDE_STEP_REASON_CODES" '
+  jq -r --argjson names "$STRIDE_STEP_EVENT_NAMES" --argjson codes "$STRIDE_STEP_REASON_CODES" "$STRIDE_JQ_WORD_CUT"'
     if type == "object" and (.workflow_steps | type) == "array" then
       [ .workflow_steps[]
         | select(type == "object" and .dispatched == false and (.name | type) == "string")
@@ -647,7 +739,9 @@ stride_step_skipped_events() {
         | {step: .name, state: "skipped"}
           + (if (.reason_code | type) == "string" and ((.reason_code as $c | $codes | index([$c])) != null)
              then {reason_code: .reason_code} else {} end)
-          + (if (.reason | type) == "string" then {reason: .reason[0:200]} else {} end)
+          + (if (.reason | type) == "string"
+             then (.reason | word_cut) as $r | (if $r == "" and .reason != "" then {} else {reason: $r} end)
+             else {} end)
       ] | .[0:19] | map(tojson) | join(",")
     else empty end' "$1" 2>/dev/null
   return 0
@@ -660,8 +754,8 @@ stride_step_skipped_events() {
 # the post: a failed post is not retried, as reporting is best effort.
 stride_step_mark() {
   local _dir="$PROJECT_DIR/.stride"
-  mkdir -p "$_dir" 2>/dev/null || return 1
-  ( set -C; : > "$_dir/.step-sent.$1.$2.$3" ) 2>/dev/null
+  stride_dir_make || return 1
+  [ ! -L "$_dir/.step-sent.$1.$2.$3" ] && ( set -C; : > "$_dir/.step-sent.$1.$2.$3" ) 2>/dev/null
 }
 
 # (W3273) Posts one step event request: step $2 (claim or complete) for task $1,
@@ -762,6 +856,7 @@ stride_step_gate() {
 # never fires PostToolUse, and its stamp would otherwise stay.
 stride_step_post_claim() {
   local _dir="$PROJECT_DIR/.stride" _m
+  stride_dir_ok || return 0
   case "$1:$2" in *[!0-9:]* | :* | *:) return 0 ;; esac
   # (W3280) And the hook outcome attempt files of any other pair, so a new
   # claim counts its attempts from 1 again. (W3378) And its waiting records.
@@ -839,7 +934,7 @@ stride_hook_outcome_event() {
   if [ "$_state" = "failed" ]; then
     [ "$_timed" = "true" ] && _ev="$_ev,\"reason_code\":\"timed_out\""
     if [ -n "$_cmd" ] && { [ "${HAS_JQ:-false}" = "true" ] || command -v jq > /dev/null 2>&1; }; then
-      _fc=$(printf '%s' "$_cmd" | jq -Rsc 'if length > 200 then (if (.[200:201] | test("^[ \t\r\n]")) then .[0:200] else (.[0:200] | sub("[^ \t\r\n]+$"; "")) end | sub("[ \t\r\n]+$"; "")) else . end' 2>/dev/null) || _fc=""
+      _fc=$(printf '%s' "$_cmd" | jq -Rsc "$STRIDE_JQ_WORD_CUT word_cut" 2>/dev/null) || _fc=""
     fi
     [ "$_fc" = '""' ] && _fc=""
     [ -n "$_fc" ] && _ev="$_ev,\"failed_command\":$_fc"
@@ -856,7 +951,7 @@ stride_hook_outcome_event() {
 # exist means .stride/ is unusable: no number, so nothing is posted.
 stride_hook_attempt_next() {
   local _dir="$PROJECT_DIR/.stride" _n=1 _f
-  mkdir -p "$_dir" 2>/dev/null || return 1
+  stride_dir_make || return 1
   while [ "$_n" -le 999 ]; do
     _f="$_dir/.hook-attempt.$1.$2.$3.$_n"
     if [ -e "$_f" ] || [ -L "$_f" ]; then
@@ -974,6 +1069,7 @@ stride_agent_step_main() {
   local _mode="$1" _dir="$PROJECT_DIR/.stride" _out _rest _tid _cid _f _seen
   local _in _type _key _step _stamp _taken _start="" _now _dur="" _mark
   [ -f "$STRIDE_MD" ] || return 0
+  stride_dir_ok || return 0
   stride_live_reporting_env_off && return 0
   [ -f "$ENV_CACHE" ] || return 0
   _out=$(stride_heartbeat_read_cache) || return 0
@@ -1012,7 +1108,8 @@ stride_agent_step_main() {
   fi
   # Take the stamp with a rename, so of two racing posts only one reads it.
   _taken="$_stamp.taken.$$"
-  if [ -f "$_stamp" ] && [ ! -L "$_stamp" ] && mv -f "$_stamp" "$_taken" 2>/dev/null; then
+  if [ -f "$_stamp" ] && [ ! -L "$_stamp" ] && [ ! -e "$_taken" ] && [ ! -L "$_taken" ] \
+     && mv -f "$_stamp" "$_taken" 2>/dev/null; then
     { IFS= read -r _start < "$_taken"; } 2>/dev/null || _start=""
     rm -f "$_taken" 2>/dev/null
   fi
@@ -1220,7 +1317,7 @@ stride_user_wait_kind() {
 stride_user_wait_lock() {
   local _seen _prev="" _same=0 _i=0
   while [ "$_i" -lt 150 ]; do
-    if ( set -C; printf '%s\n' "$2" > "$1" ) 2>/dev/null; then return 0; fi
+    if [ ! -L "$1" ] && ( set -C; printf '%s\n' "$2" > "$1" ) 2>/dev/null; then return 0; fi
     _seen=$(stride_user_wait_read "$1")
     if [ "$_seen" = "$_prev" ]; then
       _same=$((_same + 1))
@@ -1316,6 +1413,7 @@ stride_user_wait_main() {
     end:PreToolUse | end:PostToolUse | end:PostToolUseFailure | end:Stop | end:SubagentStop | end:UserPromptSubmit | end:SessionEnd) : ;;
     *) return 0 ;;
   esac
+  stride_dir_ok || return 0
   if [ "$1" = "end" ]; then
     # Nothing open, the usual case: leave before the input or the cache is read.
     for _f in "$_d"/.user-wait.* "$_d"/.user-wait-on.*; do
@@ -1470,27 +1568,111 @@ _b64_decode() {
     || true
 }
 
-# (D494, a port of stride D280) Single-quote a value for a file sourced by the
+# (D494, a port of stride D280) Single-quote a value for a file read back by the
 # shell. Embedded single quotes become '\'' (close quote, escaped quote,
-# reopen quote) and nothing inside single quotes is ever interpreted, so a
-# server-supplied value such as a crafted task title cannot run as shell code
-# when a later phase sources .stride-env-cache, and an apostrophe can no longer
-# leave a quote open that swallows every cache line after it. Newlines are
-# kept, as in stride: bash reads a quoted newline back exactly.
+# reopen quote) and nothing inside single quotes is ever interpreted, so an
+# apostrophe in a server-supplied value, such as a task title, cannot leave a
+# quote open that swallows every cache line after it. A later phase reads the
+# file as data and never runs it. Newlines are kept, as in stride.
 sq_escape() {
   local _q="'\\''"
   local _v="${1//\'/$_q}"
   printf "'%s'" "$_v"
 }
 
-# (D494) A cache key must be a plain shell variable name. The after_goal env
-# keys come from the server, and a key is written outside the quotes, so a
-# key that is not a name is never written to a sourced file.
+# (D602) The names .stride-env-cache may hold: what the claim writes and what an
+# after_goal env sends. Any other name in it is ignored.
+STRIDE_CACHE_KEYS='TASK_ID TASK_IDENTIFIER TASK_TITLE TASK_DESCRIPTION TASK_STATUS TASK_COMPLEXITY TASK_PRIORITY TASK_NEEDS_REVIEW TASK_CLAIM_ID TASK_BASE_REF TASK_BASE_REF_TRUSTED TASK_DIRTY_BASELINE BOARD_ID BOARD_NAME COLUMN_ID COLUMN_NAME AGENT_NAME GOAL_ID GOAL_IDENTIFIER GOAL_TITLE GOAL_DESCRIPTION'
+
+# Prints the cache's records under those names, one line each: KEY=, then the
+# value with \\ for a backslash and \n for a line break. A record is one
+# complete quoted value, as sq_escape writes it; any other is left out. A file
+# that ends inside a quote prints nothing.
+# The records come from $1 when it is given, else from the cache.
+filter_cache_records() {
+  local _src="$ENV_CACHE"
+  if [ -n "${1:-}" ]; then _src=/dev/stdin; else [ -f "$ENV_CACHE" ] || return 0; fi
+  LC_ALL=C awk -v q="'" -v allow="$STRIDE_CACHE_KEYS" '
+    function scan(s,   i, c) {
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (inq) { if (c == q) inq = 0 }
+        else if (esc) { esc = 0 }
+        else if (c == "\\") { esc = 1 }
+        else if (c == q) { inq = 1 }
+      }
+    }
+    # The value of one record as a single line, with each backslash written as
+    # two and each line break as \n. A record is one complete quoted value, as
+    # sq_escape writes it, with nothing before or after it; else bad is set.
+    function decode(v,   i, c, out) {
+      bad = 1; out = ""
+      if (substr(v, 1, 1) != q) return ""
+      for (i = 2; i <= length(v); i++) {
+        c = substr(v, i, 1)
+        if (c == q) {
+          if (i == length(v)) { bad = 0; return out }
+          if (substr(v, i, 4) != q "\\" q q) return ""
+          out = out q
+          i += 3
+        }
+        else if (c == "\\") out = out "\\\\"
+        else if (c == "\n") out = out "\\n"
+        else out = out c
+      }
+      return ""
+    }
+    BEGIN {
+      inq = 0; esc = 0; keep = 0; n = 0
+      na = split(allow, a, " ")
+      for (i = 1; i <= na; i++) if (a[i] != "") ok[a[i]] = 1
+    }
+    {
+      # Outside a quoted value, every line decides its own fate: a record start
+      # is admitted on its key, and anything else at this level is junk. Inside
+      # one, the start line'"'"'s verdict carries, which is what keeps a
+      # multi-line value whole.
+      if (!inq) {
+        keep = 0; rec = $0
+        if (index($0, "=") > 1) {
+          key = substr($0, 1, index($0, "=") - 1)
+          if (key in ok) keep = 1
+        }
+      }
+      else rec = rec "\n" $0
+      scan($0)
+      if (keep && !inq) {
+        val = decode(substr(rec, length(key) + 2))
+        if (!bad) { n++; kept[n] = key "=" val }
+      }
+    }
+    END { if (inq) exit 1; for (i = 1; i <= n; i++) print kept[i] }
+  ' "$_src" 2>/dev/null <<< "${1:-}" || {
+    # Said aloud: a hook that runs with no TASK_ID looks like a server problem.
+    printf 'stride-hook: env cache could not be read (unterminated quote, or awk unavailable); continuing without cached values\n' >&2
+    return 0
+  }
+}
+
+# (D602) Exports the cached values as data: nothing in the cache is ever run as
+# shell code. printf %b undoes only the two escapes filter_cache_records wrote.
+load_env_cache() {
+  local _rec _val
+  while IFS= read -r _rec; do
+    # For an empty text, printf -v in Bash 3.2 stores what it last printed.
+    _val=${_rec#*=}
+    [ -z "$_val" ] || printf -v _val '%b' "$_val"
+    export "${_rec%%=*}=$_val"
+  done < <(filter_cache_records "${1:-}")
+}
+
+# (D494) The after_goal env keys come from the server. (D602) Only the names the
+# cache may hold are taken: any other, such as BASH_ENV or PATH, would change
+# how the section's commands run.
 env_key_ok() {
-  case "$1" in
-    ''|[0-9]*|*[!A-Za-z0-9_]*) return 1 ;;
-  esac
-  return 0
+  case "$1" in ''|*[!A-Z_]*) return 1 ;; esac
+  case " $STRIDE_CACHE_KEYS " in *" $1 "*) return 0 ;; esac
+  return 1
 }
 
 # Compute the claim-time dirty baseline (W1516): one "<blobsha>\t<path>" line per
@@ -1537,11 +1719,22 @@ capture_changed_files() {
   local max_lines=500
   local trunc_marker="[diff truncated at 500 lines]"
   local bin_placeholder="[binary file — no diff captured]"
+  # (D602) git reads the path of a per-file diff as a pattern: "*.md" would
+  # match the credentials file, and a file replaced by a folder would match
+  # everything in it. So each path is passed as literal text, and the
+  # credentials file is excluded from every one of those diffs as well. A
+  # submodule shows as its commit only (--submodule=short): a user's
+  # diff.submodule=diff would write out the files inside it.
+  local no_auth=':(exclude,top,icase,glob)**/.stride_auth.md'
 
   if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
     printf '[]\n'
     return 0
   fi
+
+  # (D602) The base can come from the env cache, and git takes one that starts
+  # with a dash as an option: --output=<file> writes to that file.
+  case "$base" in -*) base="" ;; esac
 
   if [ -z "$base" ] || ! git rev-parse --verify "$base" > /dev/null 2>&1; then
     if git rev-parse --verify "HEAD~1" > /dev/null 2>&1; then
@@ -1565,7 +1758,8 @@ capture_changed_files() {
   # (git would report a path as one OR the other, not both), but the awk
   # `!seen` guard makes a single-entry-per-path invariant explicit.
   # (D67) Exclude the hook's OWN root bookkeeping artifacts from the snapshot:
-  # .stride-diff-upload-state and .stride-changed-files.json otherwise pass both
+  # .stride-env-cache (D602), .stride-diff-upload-state and
+  # .stride-changed-files.json otherwise pass both
   # the tracked-diff and untracked-not-gitignored nets and leak into a task's
   # changed_files. The match is anchored to the EXACT repo-root path (git
   # ls-files emits repo-root-relative paths), so a same-named file in a
@@ -1575,9 +1769,12 @@ capture_changed_files() {
   # .last-api-response.json capture) that are gitignored in real projects but
   # must never appear in a task's changed_files even in repos that forgot to
   # ignore them.
+  # (D602) The credentials file at ANY depth, in any letter case: a monorepo can
+  # hold one per folder, and macOS and Windows open it whatever its case. git
+  # quotes a path with special characters, so a closing quote may follow it.
   local all_files
   all_files=$(printf '%s\n%s\n' "$tracked_files" "$untracked_files" \
-    | awk 'NF && $0 != ".stride-diff-upload-state" && $0 != ".stride-changed-files.json" && $0 !~ /^\.stride\// && !seen[$0]++')
+    | awk 'NF && tolower($0) !~ /(^"?|\/)\.stride_auth\.md"?$/ && $0 != ".stride-env-cache" && $0 != ".stride-diff-upload-state" && $0 != ".stride-changed-files.json" && $0 !~ /^\.stride\// && !seen[$0]++')
 
   if [ -z "$all_files" ]; then
     printf '[]\n'
@@ -1612,9 +1809,17 @@ capture_changed_files() {
   local _committed_range
   _committed_range=$(git diff --name-only "$base" HEAD 2>/dev/null || printf '')
 
-  local file
+  # (D602) A .stride_auth.md can be a link, and what is written there then lands
+  # in the file it points at. So that file is left out as well.
+  local _auth_files _af file
+  _auth_files=$(printf '%s\n' .stride_auth.md; git -c core.quotePath=false ls-files --cached --others 2>/dev/null \
+    | grep -iE '(^|/)\.stride_auth\.md$')
+
   while IFS= read -r file; do
     [ -z "$file" ] && continue
+    while IFS= read -r _af; do
+      [ "$file" -ef "$_af" ] && continue 2
+    done <<< "$_auth_files"
 
     # (W1516) Skip a path that was already dirty at claim time AND whose content
     # is unchanged since — a pre-existing, task-untouched edit that must not be
@@ -1674,7 +1879,7 @@ capture_changed_files() {
       # instead of a unified patch. Sniffing that prefix is more reliable
       # than a NUL-byte grep (bash truncates $'\0' to an empty pattern,
       # which matches every line and falsely flags text files as binary).
-      diff_text=$(git diff --no-index --no-color /dev/null "$file" 2>/dev/null)
+      diff_text=$(git diff --no-index --no-color -- /dev/null "$file" 2>/dev/null)
       # For new files, --no-index emits a header (`diff --git`,
       # `new file mode`, `index ...`) BEFORE the "Binary files ... differ"
       # sentinel line, so we have to check anywhere in the output rather
@@ -1702,7 +1907,7 @@ capture_changed_files() {
       if [ "$is_untracked" -eq 0 ]; then
         # Tracked: working-tree diff vs base (committed + staged + unstaged
         # changes all in one diff).
-        diff_text=$(git diff "$base" -- "$file" 2>/dev/null || printf '')
+        diff_text=$(git diff --submodule=short "$base" -- ":(literal)$file" "$no_auth" 2>/dev/null || printf '')
       fi
       # diff_text for untracked was already captured above.
       local line_count=0
@@ -1718,7 +1923,8 @@ ${trunc_marker}"
       fi
     fi
 
-    jq -n --arg path "$file" --arg diff "$diff_text" '{path: $path, diff: $diff}' >> "$jsonl_file"
+    # The diff goes in on stdin: other local users can read arguments (D602).
+    printf '%s' "$diff_text" | jq -Rs --arg path "$file" '{path: $path, diff: .}' >> "$jsonl_file"
   done <<< "$all_files"
 
   if [ -s "$jsonl_file" ]; then
@@ -1729,38 +1935,6 @@ ${trunc_marker}"
   rm -f "$jsonl_file"
 }
 
-# Helper: resolve the Stride API base URL for the changed_files upload.
-# Primary source is $PROJECT_DIR/.stride_auth.md (the same file the agent
-# reads) — its `**API URL:** `<url>`` line. Falls back to a literal URL in the
-# intercepted $COMMAND for back-compat when the auth file is absent. Prints the
-# URL (or empty) on stdout.
-resolve_stride_api_url() {
-  local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
-  if [ -f "$_auth" ]; then
-    _url=$(grep -E '\*\*API URL:\*\*' "$_auth" | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1 || true)
-  fi
-  if [ -z "$_url" ]; then
-    _url=$(printf '%s' "${COMMAND:-}" | grep -oE 'https?://[A-Za-z0-9._-]+(:[0-9]+)?' | head -n 1 || true)
-  fi
-  printf '%s' "$_url"
-}
-
-# Helper: resolve the Stride API bearer token for the changed_files upload.
-# Primary source is the production `**API Token:** `<token>`` line in
-# $PROJECT_DIR/.stride_auth.md — deliberately NOT the `**Local API Token:**`
-# line (the `**API Token:**` pattern does not match `**Local API Token:**`).
-# Falls back to a literal `Bearer <token>` in the intercepted $COMMAND. Prints
-# the token (or empty) on stdout; never logs it.
-resolve_stride_api_token() {
-  local _auth="$PROJECT_DIR/.stride_auth.md" _tok=""
-  if [ -f "$_auth" ]; then
-    _tok=$(grep -E '\*\*API Token:\*\*' "$_auth" | grep -oE '`[^`]+`' | head -n 1 | tr -d '`' || true)
-  fi
-  if [ -z "$_tok" ]; then
-    _tok=$(printf '%s' "${COMMAND:-}" | grep -oE 'Bearer +[A-Za-z0-9._+/=-]+' | head -n 1 | sed 's/^Bearer  *//' || true)
-  fi
-  printf '%s' "$_tok"
-}
 
 # (W2994, a port of stride W2993) Should this completion send no diff at all?
 # True only when the server said the task needs no review: TASK_NEEDS_REVIEW is
@@ -1803,25 +1977,37 @@ task_skips_diff_upload() {
 # Shared by finalize_after_doing and the before_review self-heal (W1094) —
 # callers MUST capture stdout or the code would leak into the hook's
 # structured-JSON stdout contract.
+# (D602) Neither the token nor the diff is ever a curl argument, which any local
+# user can read in the process list: the token goes in on stdin and the body
+# from a 0600 temporary file, deleted once curl returns.
 upload_changed_files_snapshot() {
   local _task_id="$1" _api_base="$2" _token="$3"
-  local _b64="" _http_code
+  local _snap="$PROJECT_DIR/.stride-changed-files.json" _b64="" _http_code=000
+  _bodyf=""
   if command -v base64 > /dev/null 2>&1; then
-    _b64=$(base64 < "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null | tr -d '\r\n')
+    _b64=$(base64 < "$_snap" 2>/dev/null | tr -d '\r\n')
   fi
 
-  if [ -n "$_b64" ]; then
-    _http_code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-      -H "Authorization: Bearer $_token" \
-      -H 'Content-Type: application/json' \
-      -d "{\"changed_files\":{\"encoding\":\"base64\",\"data\":\"$_b64\"}}" \
-      "$_api_base/api/tasks/$_task_id/changed_files" 2>/dev/null || printf '000')
-  else
-    _http_code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-      -H "Authorization: Bearer $_token" \
-      -H 'Content-Type: application/json' \
-      -d "{\"changed_files\":$(cat "$PROJECT_DIR/.stride-changed-files.json")}" \
-      "$_api_base/api/tasks/$_task_id/changed_files" 2>/dev/null || printf '000')
+  # Every caller runs this in a command substitution, so the traps cover that
+  # subshell alone: the file goes when it ends, an interrupt included. _bodyf is
+  # not local, so that the EXIT trap can still read it.
+  trap 'rm -f "$_bodyf" 2>/dev/null' EXIT
+  trap 'exit 1' HUP INT TERM
+  _bodyf=$(umask 077 && mktemp "${TMPDIR:-/tmp}/stride-upload.XXXXXX" 2>/dev/null) || _bodyf=""
+  if [ -n "$_bodyf" ]; then
+    if {
+      if [ -n "$_b64" ]; then
+        printf '{"changed_files":{"encoding":"base64","data":"%s"}}' "$_b64"
+      else
+        printf '{"changed_files":' && cat "$_snap" && printf '}'
+      fi
+    } > "$_bodyf" 2>/dev/null; then
+      _http_code=$(printf 'Authorization: Bearer %s\n' "$_token" | curl -q -s --globoff $(stride_no_proxy "$_api_base") \
+        --proto '=http,https' --connect-timeout 5 --max-time 30 -o /dev/null -w '%{http_code}' \
+        -X PUT -H 'Content-Type: application/json' -H @- --data-binary "@$_bodyf" \
+        "$_api_base/api/tasks/$_task_id/changed_files" 2>/dev/null) || _http_code=000
+    fi
+    rm -f "$_bodyf" 2>/dev/null || true
   fi
 
   # Surface a failed upload instead of dropping it silently. The diff is
@@ -1854,7 +2040,7 @@ record_diff_upload_state() {
     if [ -n "${3:-}" ]; then
       printf 'base=%s\n' "$3"
     fi
-  } > "$PROJECT_DIR/.stride-diff-upload-state" 2>/dev/null || true
+  } | stride_state_write "$PROJECT_DIR/.stride-diff-upload-state" || true
 }
 
 # (D127) Resolve the authoritative task id for the CURRENT completion from the
@@ -1944,11 +2130,9 @@ resolve_snapshot_base() {
 
 # Helper: persist the per-file diff snapshot, then fire-and-forget PUT it to
 # the Stride server. Runs only for after_doing; capture and upload failures
-# are both non-fatal. URL and token are resolved by resolve_stride_api_url /
-# resolve_stride_api_token — preferring $PROJECT_DIR/.stride_auth.md so the
-# upload works whether the agent's completion curl used literal values or shell
-# variables ($STRIDE_API_URL / $STRIDE_API_TOKEN), with the $COMMAND literal
-# extraction kept as a back-compat fallback.
+# are both non-fatal. The URL and token come from .stride_auth.md only
+# (stride_heartbeat_auth_url / stride_heartbeat_auth_token), never from the
+# agent's command (D602); without both, nothing is sent.
 # Placed before the early-return guards so tests can source this script and
 # invoke finalize_after_doing in isolation.
 finalize_after_doing() {
@@ -1986,14 +2170,17 @@ finalize_after_doing() {
       SNAP_BASE_RESOLVED_DONE=true
     fi
     snapshot=$(capture_changed_files "${SNAP_BASE_RESOLVED:-}" 2>/dev/null || printf '[]')
-    printf '%s\n' "$snapshot" > "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
+    # (D602) Not written means nothing to send: what a link of that name points at
+    # is never read as the diff.
+    printf '%s\n' "$snapshot" | stride_state_write "$PROJECT_DIR/.stride-changed-files.json" \
+      || rm -f "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
 
     # No-op silently if any prerequisite is missing — preserves the on-disk
     # snapshot for legacy --argjson cf consumers.
     if [ "${HAS_JQ:-false}" = "true" ] && command -v curl > /dev/null 2>&1 && [ -n "$_tid" ]; then
       local _api_base _token
-      _api_base=$(resolve_stride_api_url)
-      _token=$(resolve_stride_api_token)
+      _api_base=$(stride_heartbeat_auth_url)
+      _token=$(stride_heartbeat_auth_token)
       if [ -n "$_api_base" ] && [ -n "$_token" ]; then
         # Upload via the shared D61 transport-envelope helper.
         local _http_code
@@ -2046,7 +2233,7 @@ finalize_before_doing() {
     echo "TASK_BASE_REF='$_base_ref'"
     echo "TASK_BASE_REF_TRUSTED='1'"
     echo "TASK_DIRTY_BASELINE='$_dirty_baseline_b64'"
-  } > "$ENV_CACHE" 2>/dev/null || true
+  } | stride_state_write "$ENV_CACHE" || true
   export TASK_BASE_REF="$_base_ref"
   export TASK_BASE_REF_TRUSTED="1"
   export TASK_DIRTY_BASELINE="$_dirty_baseline_b64"
@@ -2100,8 +2287,8 @@ self_heal_changed_files_upload() {
   # Resolve credentials BEFORE overwriting the snapshot — when no PUT is
   # possible the stale on-disk snapshot must be left untouched.
   local _api_base _token
-  _api_base=$(resolve_stride_api_url)
-  _token=$(resolve_stride_api_token)
+  _api_base=$(stride_heartbeat_auth_url)
+  _token=$(stride_heartbeat_auth_token)
   if [ -z "$_api_base" ] || [ -z "$_token" ]; then
     return 0
   fi
@@ -2122,7 +2309,10 @@ self_heal_changed_files_upload() {
     _snap_base=$( (cd "$PROJECT_DIR" 2>/dev/null && resolve_snapshot_base "${TASK_BASE_REF:-}") || printf '%s' "${TASK_BASE_REF:-}")
   fi
   _snapshot=$( (cd "$PROJECT_DIR" && capture_changed_files "$_snap_base") 2>/dev/null || printf '[]')
-  printf '%s\n' "$_snapshot" > "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
+  # (D602) Not written means nothing to send: what a link of that name points at
+  # is never read as the diff.
+  printf '%s\n' "$_snapshot" | stride_state_write "$PROJECT_DIR/.stride-changed-files.json" \
+    || rm -f "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
   _http_code=$(upload_changed_files_snapshot "$_tid" "$_api_base" "$_token")
   record_diff_upload_state "$_tid" "$_http_code" "$_snap_base"
   # (W1658) before_review is the LAST retry. If it still did not land, the diff
@@ -2136,7 +2326,7 @@ self_heal_changed_files_upload() {
     *)
       printf 'stride-hook: CHANGED_FILES UPLOAD UNRESOLVED for task %s (HTTP %s) after the before_review retry — the review will show NO file diffs. Re-run the changed_files PUT to recover.\n' \
         "$_tid" "$_http_code" >&2
-      printf 'unresolved=yes\n' >> "$PROJECT_DIR/.stride-diff-upload-state" 2>/dev/null || true
+      printf 'unresolved=yes\n' | stride_state_append "$PROJECT_DIR/.stride-diff-upload-state" || true
       ;;
   esac
   return 0
@@ -2593,8 +2783,7 @@ capture_canonical_response() {
   # overwrite a good (e.g. curl-tee'd) canonical file.
   echo "$_payload" | jq -e . > /dev/null 2>&1 || return 0
 
-  mkdir -p "$(dirname "$RESPONSE_FILE")" 2>/dev/null || return 0
-  printf '%s' "$_payload" > "$RESPONSE_FILE" 2>/dev/null || true
+  printf '%s' "$_payload" | stride_state_write "$RESPONSE_FILE" || true
 }
 
 # (W1086) The persisted-output file a large tool response leaves behind. When
@@ -2989,7 +3178,7 @@ write_loop_state() {
     printf 'stride-hook: loop-state path is not a regular file; not recording\n' >&2
     return 0
   fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || {
+  stride_dir_make || {
     printf 'stride-hook: could not create .stride/ for the loop state; continuing\n' >&2
     return 0
   }
@@ -2998,7 +3187,7 @@ write_loop_state() {
     return 0
   }
   if printf '%s\n' "$_json" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$LOOP_STATE_FILE" 2>/dev/null || {
+    stride_state_commit "$_tmp" "$LOOP_STATE_FILE" || {
       printf 'stride-hook: could not move the loop state into place; continuing\n' >&2
       rm -f "$_tmp" 2>/dev/null
     }
@@ -3037,10 +3226,10 @@ write_session_key() {
     { IFS= read -r _old < "$_file"; } 2>/dev/null || :
     [ "$_old" = "$_key" ] && return 0
   fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
+  stride_dir_make || return 0
   _tmp=$(mktemp "$_file.XXXXXX" 2>/dev/null) || return 0
   if printf '%s\n' "$_key" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+    stride_state_commit "$_tmp" "$_file" || :
   else
     rm -f "$_tmp" 2>/dev/null
   fi
@@ -3064,10 +3253,10 @@ record_completed_claim() {
   esac
   _id=$(printf '%s' "${1:-}" | jq -r '.data.id // empty | tostring' 2>/dev/null || echo "")
   [ "$_id" = "$_tid" ] || return 0
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || return 0
+  stride_dir_make || return 0
   _tmp=$(mktemp "$_file.XXXXXX" 2>/dev/null) || return 0
   if printf '%s:%s\n' "$_tid" "$_cid" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+    stride_state_commit "$_tmp" "$_file" || :
   else
     rm -f "$_tmp" 2>/dev/null
   fi
@@ -3306,7 +3495,7 @@ write_task_file() {
     printf 'stride-hook: the task-file path exists and is not a regular file; no task file written\n' >&2
     return 0
   fi
-  mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null || {
+  stride_dir_make || {
     printf 'stride-hook: .stride/ could not be created; no task file written\n' >&2
     return 0
   }
@@ -3315,7 +3504,7 @@ write_task_file() {
     return 0
   }
   if printf '%s\n' "$_json" > "$_tmp" 2>/dev/null; then
-    mv -f "$_tmp" "$_dest" 2>/dev/null || {
+    stride_state_commit "$_tmp" "$_dest" || {
       printf 'stride-hook: the staged task file could not be renamed into place; no task file written\n' >&2
       rm -f "$_tmp" 2>/dev/null
     }
@@ -3512,14 +3701,12 @@ download_task_attachments() {
     return 0
   fi
 
-  # The URL and token come from .stride_auth.md ONLY. Both resolvers fall
-  # back to text in the intercepted command, which is right for the
-  # changed_files upload but not here: the contract joins download paths to
-  # the configured API URL and nothing else. Plain http is allowed only for a
-  # loopback API URL; anything else, or no token, fetches nothing.
-  _api=$(COMMAND='' resolve_stride_api_url)
+  # The contract joins download paths to the configured API URL and nothing
+  # else. Plain http is allowed only for a loopback API URL; anything else, or
+  # no token, fetches nothing.
+  _api=$(stride_heartbeat_auth_url)
   _api="${_api%/}"
-  _tok=$(COMMAND='' resolve_stride_api_token)
+  _tok=$(stride_heartbeat_auth_token)
   _proto=''
   case "$_api" in
     https://?*) _proto='=https' ;;
@@ -3530,7 +3717,7 @@ download_task_attachments() {
       ;;
   esac
   [ -n "$_tok" ] || _proto=
-  _ua=$(curl --version 2>/dev/null | head -n 1)
+  _ua=$(curl -q --version 2>/dev/null | head -n 1)
   _ua="${_ua#curl }"; _ua="${_ua%% *}"
   case "$_ua" in '' | *[!0-9.]*) _ua='8' ;; esac
   _ua="curl/$_ua"
@@ -3570,7 +3757,7 @@ download_task_attachments() {
       if [ -z "$_codef" ]; then
         _code=000; _rc=6
       else
-        printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -s --globoff --proto "$_proto" \
+        printf 'Authorization: Bearer %s\n' "$_tok" | curl -q -s --globoff $(stride_no_proxy "$_api") --proto "$_proto" \
           --max-time "$_left" --max-filesize "$(( _size > 0 ? _size : 1 ))" -A "$_ua" -H @- \
           -w '%{stderr}%{http_code}' -o - "$_api$_path" 2> "$_codef" \
           | head -c "$(( _size + 1 ))" > "$_part" 2>/dev/null
@@ -3755,7 +3942,7 @@ export_after_goal_env() {
       # follow-up PATCH /api/tasks/:goal_id/after_goal process (which does NOT
       # inherit this hook's process env) can read GOAL_* too.
       # (D494) The value is server-supplied: escape it, never wrap it raw.
-      printf '%s=%s\n' "$_key" "$(sq_escape "$_val")" >> "$ENV_CACHE" 2>/dev/null || true
+      printf '%s=%s\n' "$_key" "$(sq_escape "$_val")" | stride_state_append "$ENV_CACHE" || true
     done <<< "$_keys"
   fi
 
@@ -3769,7 +3956,7 @@ export_after_goal_env() {
     _parent=$(echo "$_payload" | jq -r '.data.parent_id // .parent_id // empty' 2>/dev/null || true)
     if [ -n "$_parent" ] && [ "$_parent" != "null" ]; then
       export "GOAL_ID=$_parent"
-      printf 'GOAL_ID=%s\n' "$(sq_escape "$_parent")" >> "$ENV_CACHE" 2>/dev/null || true
+      printf 'GOAL_ID=%s\n' "$(sq_escape "$_parent")" | stride_state_append "$ENV_CACHE" || true
     fi
   fi
 }
@@ -3808,13 +3995,12 @@ detect_after_goal_via_api() {
   [ -n "${TASK_ID:-}" ] || return 1
 
   local _api_base _token _resp _armed _payload
-  _api_base=$(resolve_stride_api_url)
-  _token=$(resolve_stride_api_token)
+  _api_base=$(stride_heartbeat_auth_url)
+  _token=$(stride_heartbeat_auth_token)
   [ -n "$_api_base" ] && [ -n "$_token" ] || return 1
 
-  _resp=$(curl -s --max-time 10 \
-    -H "Authorization: Bearer $_token" \
-    "$_api_base/api/tasks/$TASK_ID/after_goal_status" 2>/dev/null || printf '')
+  _resp=$(printf 'Authorization: Bearer %s\n' "$_token" | curl -q -s --globoff $(stride_no_proxy "$_api_base") --proto '=http,https' \
+    --max-time 10 -H @- "$_api_base/api/tasks/$TASK_ID/after_goal_status" 2>/dev/null || printf '')
   [ -n "$_resp" ] || return 1
   echo "$_resp" | jq -e . > /dev/null 2>&1 || return 1
 
@@ -4827,11 +5013,11 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
 
     # Values are single-quote escaped via sq_escape (D494, a port of stride
     # D280), so a title with spaces, an apostrophe or shell syntax is stored as
-    # data and sourced back exactly. Identity
+    # data and read back exactly. Identity
     # lines ONLY — no TASK_BASE_REF / TASK_DIRTY_BASELINE / TASK_BASE_REF_TRUSTED
     # (finalize_before_doing writes those post-section); overwriting the whole
     # cache here also strips any inherited base/baseline/trust marker.
-    {
+    STRIDE_CLAIM_CACHE=$({
       echo "TASK_ID=$(sq_escape "$(echo "$TASK_JSON" | jq -r '.id // empty')")"
       echo "TASK_IDENTIFIER=$(sq_escape "$(echo "$TASK_JSON" | jq -r '.identifier // empty')")"
       echo "TASK_TITLE=$(sq_escape "$(echo "$TASK_JSON" | jq -r '.title // empty')")"
@@ -4847,7 +5033,14 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
       if [ -n "$_claim_id" ]; then
         echo "TASK_CLAIM_ID=$(sq_escape "$_claim_id")"
       fi
-    } > "$ENV_CACHE" 2>/dev/null || true
+    })
+    if stride_dir_ok; then
+      printf '%s\n' "$STRIDE_CLAIM_CACHE" | stride_state_write "$ENV_CACHE" || true
+      STRIDE_CLAIM_CACHE=""
+    else
+      # The claim's own commands still get its values, from this text.
+      printf 'stride-hook: .stride is a link or not a folder, so it is not used and nothing is recorded\n' >&2
+    fi
   elif [ -f "$ENV_CACHE" ]; then
     # (W1086/D142) No parseable response and no usable persisted file: keep the
     # existing TASK_ identity lines (a later completion can still recover
@@ -4857,7 +5050,7 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
     # or session must never survive a claim.
     _preserved=$(grep -v -e '^TASK_BASE_REF=' -e '^TASK_BASE_REF_TRUSTED=' -e '^TASK_DIRTY_BASELINE=' -e '^TASK_CLAIM_ID=' "$ENV_CACHE" 2>/dev/null || true)
     if [ -n "$_preserved" ]; then
-      printf '%s\n' "$_preserved" > "$ENV_CACHE" 2>/dev/null || true
+      printf '%s\n' "$_preserved" | stride_state_write "$ENV_CACHE" || true
     else
       rm -f "$ENV_CACHE" 2>/dev/null || true
     fi
@@ -4907,10 +5100,12 @@ fi
 unset TASK_NEEDS_REVIEW
 
 # Load cached env vars if available (all hooks benefit from this)
-if [ -f "$ENV_CACHE" ]; then
-  set -a
-  . "$ENV_CACHE" 2>/dev/null || true
-  set +a
+if [ -n "${STRIDE_CLAIM_CACHE:-}" ]; then
+  load_env_cache "$STRIDE_CLAIM_CACHE"
+elif [ -f "$ENV_CACHE" ]; then
+  # (D602) Only the known names, and each value as data: see
+  # filter_cache_records and load_env_cache. A broken cache loads nothing.
+  load_env_cache
 fi
 
 # --- (W1094) Changed-files upload self-heal ---

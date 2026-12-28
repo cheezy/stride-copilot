@@ -36,12 +36,13 @@ $ErrorActionPreference = 'Continue'
 
 $ProjectDir = $env:CLAUDE_PROJECT_DIR
 if (-not $ProjectDir) { $ProjectDir = (Get-Location).Path }
-$StrideDir = Join-Path $ProjectDir '.stride'
 $script:NoExclude = $false
 . (Join-Path $PSScriptRoot 'stride-skip-list.ps1')
 # The helper resolves its root by the same rule (CLAUDE_PROJECT_DIR, else the
 # working directory); pin its file to this script's root all the same, so the
 # skip list always sits beside .continuous-mode.
+# (D602) The helper points its folder below a file when .stride is a link.
+$StrideDir = $SkipStrideDir
 $SkipFile = Join-Path $StrideDir '.session-skip'
 $StopFile = Join-Path $StrideDir '.continuous-stop'
 $Usage = 'usage: stride-wait.sh ready | review <task-id> <completed-at>'
@@ -66,7 +67,7 @@ function Resolve-StrideApiUrl {
     $url = ''
     if (Test-Path -LiteralPath $auth) {
         $line = Get-Content -LiteralPath $auth | Where-Object { $_ -match '\*\*API URL:\*\*' } | Select-Object -First 1
-        if ($line -and $line -match 'https?://[A-Za-z0-9._:/-]+') { $url = $Matches[0] }
+        if ($line -and $line -match '`https?://[^`]*|https?://[^`<>)"\s]+') { $url = $Matches[0].TrimStart('`') }
     }
     return $url
 }
@@ -218,7 +219,16 @@ $Api = $Api.TrimEnd('/')
 $script:Token = Resolve-StrideApiToken
 $protoOk = $false
 if ($Api -match '^https://.+') { $protoOk = $true }
-elseif ($Api -match '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]*)?$') { $protoOk = $true }
+elseif ($Api -match '^http://(localhost|127\.0\.0\.1)(:[0-9]*)?$') { $protoOk = $true }
+# (D602) The same rules as the hooks: a value with any other character is
+# refused whole, never cut short to something else.
+if ($Api -cnotmatch '^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._/-]*)?\z') { $protoOk = $false }
+if ($script:Token -cnotmatch '^[A-Za-z0-9._~+/=-]+\z') { $script:Token = '' }
+if ($Api -like 'http://*' -and $PSVersionTable.PSVersion.Major -ge 6) {
+    # (D602) PowerShell 7 sends even a request to this computer through a
+    # proxy named in http_proxy; Windows PowerShell never does.
+    [System.Net.Http.HttpClient]::DefaultProxy = New-Object System.Net.WebProxy
+}
 if (-not $script:Token -or -not $protoOk) { Exit-WithLine -Line 'config missing' -Code 4 }
 
 # --- one poll: 'none' (nothing yet), 'transient' (back off); exits on a result

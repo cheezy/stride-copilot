@@ -19,23 +19,142 @@ $Phase = if ($args.Count -gt 0) { $args[0] } else { '' }
 $ProjectDir = if ($env:CLAUDE_PROJECT_DIR) { $env:CLAUDE_PROJECT_DIR } else { '.' }
 $StrideMd = Join-Path $ProjectDir '.stride.md'
 $EnvCache = Join-Path $ProjectDir '.stride-env-cache'
+
+# (D602) A project folder can hold files someone else made, so no write to the
+# plugin's state may follow a link out of it.
+
+# The attributes of what is at $Path itself, a link (a dangling one too) never
+# followed; -1 when nothing is there.
+function Get-StridePathAttribute {
+    param([string]$Path)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    return [int](New-Object System.IO.FileInfo($full)).Attributes
+}
+
+function Test-StrideLink {
+    param([string]$Path)
+    $a = Get-StridePathAttribute -Path $Path
+    return ($a -ne -1 -and ($a -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+# Removes a link and leaves what it points at alone. Anything else stays.
+function Remove-StrideLink {
+    param([string]$Path)
+    if (-not (Test-StrideLink -Path $Path)) { return }
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    try { [System.IO.File]::Delete($full) } catch { }
+    # Windows removes a link to a directory only as a directory.
+    if (Test-StrideLink -Path $Path) { try { [System.IO.Directory]::Delete($full, $false) } catch { } }
+}
+
+# Renames the finished temporary file $Tmp onto the state file $Dest. A link
+# there is removed first: Move-Item would move INTO a linked directory. Throws
+# when it cannot, so the caller's catch cleans up.
+function Move-StrideStateFile {
+    param([string]$Tmp, [string]$Dest)
+    Remove-StrideLink -Path $Dest
+    if ((Test-StrideLink -Path $Dest) -or (Test-Path -LiteralPath $Dest -PathType Container)) {
+        throw 'the state path is not a file'
+    }
+    Move-Item -LiteralPath $Tmp -Destination $Dest -Force -ErrorAction Stop
+}
+
+# True while .stride may be used: a real directory, or absent. A link, or
+# anything else of that name, is never used, and nothing is then recorded.
+function Test-StrideDirOk {
+    $a = Get-StridePathAttribute -Path (Join-Path $ProjectDir '.stride')
+    if ($a -eq -1) { return $true }
+    return (($a -band [int][System.IO.FileAttributes]::ReparsePoint) -eq 0 -and
+        ($a -band [int][System.IO.FileAttributes]::Directory) -ne 0)
+}
+
+# The state directory. While .stride is not used this names a place below a
+# file, where no path can exist: every read finds nothing, every write fails.
+function Get-StrideDir {
+    if (Test-StrideDirOk) { return (Join-Path $ProjectDir '.stride') }
+    if ($env:OS -eq 'Windows_NT') { return (Join-Path $PSCommandPath '.stride') }
+    return '/dev/null/.stride'
+}
+
+# Writes $Text to the state file $Dest through a temporary file and a rename, as
+# UTF-8 with no byte-order mark. -Append adds to it only while it is a regular
+# file; anything else is replaced, never written through. $false when it cannot.
+function Write-StrideStateFile {
+    param([string]$Dest, [string]$Text, [switch]$Append)
+    $tmp = $null
+    try {
+        $dir = Get-StrideDir
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null
+        }
+        # Absolute: .NET resolves a relative path against another directory.
+        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dest)
+        if ($Append -and (Test-Path -LiteralPath $full -PathType Leaf) -and -not (Test-StrideLink -Path $full)) {
+            [System.IO.File]::AppendAllText($full, $Text)
+            return $true
+        }
+        $tmp = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+            (Join-Path $dir ('state.' + [guid]::NewGuid().ToString('N'))))
+        [System.IO.File]::WriteAllText($tmp, $Text)
+        Move-StrideStateFile -Tmp $tmp -Dest $full
+        return $true
+    } catch {
+        if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        return $false
+    }
+}
+
+# Creates the empty state file $Path, only where nothing exists: $false when
+# something does. The link test is for Windows, where CreateNew follows a link to
+# nothing and makes the file it points at.
+function New-StrideStateFile {
+    param([string]$Path)
+    if (Test-StrideLink -Path $Path) { return $false }
+    try {
+        [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+        return $true
+    } catch { return $false }
+}
+
+# The bash twin's stride_agent_links_clear: before every Bash command, removes the
+# links in .stride, whatever their names, and those one folder down, since the
+# skills' own commands write there with a plain > or tee. Real files stay.
+# attachments is left alone: a download through a link there is refused below.
+function Clear-StrideAgentLinks {
+    param([string]$Dir, [int]$Depth = 2)
+    foreach ($n in @([IO.Directory]::GetFileSystemEntries($Dir))) {
+        if ($Depth -eq 2 -and [IO.Path]::GetFileName($n) -ceq 'attachments') { continue }
+        if (Test-StrideLink -Path $n) { Remove-StrideLink -Path $n }
+        elseif ($Depth -gt 1 -and [IO.Directory]::Exists($n)) { Clear-StrideAgentLinks -Dir $n -Depth ($Depth - 1) }
+    }
+}
+if ($Phase -ceq 'pre' -and (Test-StrideDirOk) -and
+    (Test-Path -LiteralPath (Join-Path $ProjectDir '.stride') -PathType Container)) {
+    try { Clear-StrideAgentLinks -Dir (Get-StrideDir) } catch { }
+}
+# A cache that is a link would be read through it, and the text of the file it
+# points at, such as the credentials, copied into the project.
+if (($Phase -ceq 'pre' -or $Phase -ceq 'post') -and (Test-StrideLink -Path $EnvCache)) { Remove-StrideLink -Path $EnvCache }
+
 # (D118) Canonical API-response snapshot. When present, after_goal detection,
 # env forwarding, and the claim env-cache refresh prefer it over the harness-
 # truncatable tool_response.stdout. Best-effort fast path only — the reliability
 # guarantee is D119's hook-initiated fresh call.
-$ResponseFile = Join-Path $ProjectDir '.stride/.last-api-response.json'
+$ResponseFile = Join-Path (Get-StrideDir) '.last-api-response.json'
 
 # (W2147) Loop state — the mirror of the bash twin's $LOOP_STATE_FILE. The Stop
 # gate cannot refuse an action it has no evidence for, so a successful
 # completion records that it happened and the next claim clears it. Written by
 # the hook rather than the agent on purpose: an agent-written marker is exactly
 # as skippable as the instruction it replaces.
-$LoopStateFile = Join-Path $ProjectDir '.stride/.loop-state.json'
+$LoopStateFile = Join-Path (Get-StrideDir) '.loop-state.json'
 
 # (W2526) The RAW text of the proven claim's `data` object, kept for the
 # attachment download that runs after the before_doing section. Declared here
 # because Set-StrictMode makes reading an unset variable an error.
 $script:AttachmentTaskText = $null
+# (D602) The claim's cache lines while .stride is not used and none is written.
+$script:ClaimCacheLines = $null
 # (W3251, port of stride W3188) The claim's claim_id, kept as TASK_CLAIM_ID
 # for the heartbeat. Set only inside the claim arm's proven-identity branch.
 # Declared here because Set-StrictMode makes reading an unset variable an error.
@@ -49,13 +168,13 @@ $script:HookStartUtc = [DateTime]::UtcNow
 
 # --- (D494, a port of stride D280) .stride-env-cache value quoting ---
 #
-# The cache is SOURCED by the bash twin, so every value is written the way the
+# The bash twin reads this cache too, so every value is written the way the
 # bash twin's sq_escape writes it, and this twin's loader unquotes it exactly.
 # The writer change and the loader change have to land together: escaped
 # writers with a verbatim loader would hand every consumer a quoted value, and
-# a verbatim writer lets a server-supplied title run as shell code in bash.
+# a verbatim writer lets a server-supplied title add a record of its own.
 
-# Quote a value the way bash's sq_escape does, for a file bash SOURCES: wrap in
+# Quote a value the way bash's sq_escape does: wrap in
 # single quotes and render every embedded ' as the four characters '\'' (close,
 # escaped literal quote, reopen). Inside single quotes bash treats $, backtick
 # and backslash as inert, so a hostile value stays data.
@@ -77,16 +196,15 @@ function ConvertTo-FlatEnvValue {
     return ($Value -replace '[\r\n\u0085\u2028\u2029]', ' ')
 }
 
-# The exact inverse of ConvertTo-ShSingleQuoted, for the bulk loader. bash gets
-# unquoting free from `. "$ENV_CACHE"`; this loader is a line regex, so it must
-# unquote itself or every consumer sees a value wrapped in quotes.
+# The exact inverse of ConvertTo-ShSingleQuoted, for the bulk loader, which
+# must unquote or every consumer sees a value wrapped in quotes.
 #
 # NOT a .Trim("'"): trimming is not the inverse of the escaper. On 'a'\''b' it
 # would leave the interior \'' in place, and on a value that legitimately ends
 # in a quote it eats real data.
 #
-# A value without surrounding quotes is returned verbatim: a cache written by a
-# pre-D494 twin holds bare values, and this loader still has to read those.
+# A value without surrounding quotes is returned verbatim; the loader refuses
+# such a value before it gets here (D602).
 function ConvertFrom-ShSingleQuoted {
     param([string]$Value)
     if ($null -eq $Value) { return '' }
@@ -95,53 +213,59 @@ function ConvertFrom-ShSingleQuoted {
     return $Value.Substring(1, $Value.Length - 2).Replace("'\''", "'")
 }
 
-# A cache key must be a plain shell variable name: keys are written outside the
-# quotes, and the after_goal env keys come from the server.
-# \A and \z, never ^ and $: .NET's $ also matches before a final newline,
-# which would admit a key such as "reboot<newline>" and write a bare command
-# line into a file bash sources.
+# The after_goal env keys come from the server. (D602) Only the names the cache
+# may hold are taken: any other, such as BASH_ENV or PATH, would change how the
+# section's commands run.
 function Test-EnvCacheKey {
     param([string]$Key)
-    return ($null -ne $Key -and $Key -cmatch '\A[A-Za-z_][A-Za-z0-9_]*\z')
+    return ($script:StrideCacheKeys -ccontains $Key)
 }
 
-# Parse .stride-env-cache lines into Key/Value records for the bulk loader.
-#
-# The bash twin keeps a newline inside an sq_escape'd value (bash reads it back
-# exactly), so a value it wrote can span lines. A value that opens a quote and
-# does not close it on its own line is joined with the following lines up to
-# the first line that completes it, so a "KEY=value" line inside a quoted title
-# is never read as a record of its own and the title is unquoted exactly. If no
-# later line completes it (a legacy cache with an unescaped apostrophe), the
-# line is read on its own, as before, and nothing after it is swallowed. A key
-# that is not a plain variable name is skipped.
+# (D602) The names .stride-env-cache may hold, as in the bash twin's
+# STRIDE_CACHE_KEYS. Any other name in it is ignored.
+$script:StrideCacheKeys = @(
+    'TASK_ID', 'TASK_IDENTIFIER', 'TASK_TITLE', 'TASK_DESCRIPTION', 'TASK_STATUS',
+    'TASK_COMPLEXITY', 'TASK_PRIORITY', 'TASK_NEEDS_REVIEW', 'TASK_CLAIM_ID',
+    'TASK_BASE_REF', 'TASK_BASE_REF_TRUSTED', 'TASK_DIRTY_BASELINE',
+    'BOARD_ID', 'BOARD_NAME', 'COLUMN_ID', 'COLUMN_NAME', 'AGENT_NAME',
+    'GOAL_ID', 'GOAL_IDENTIFIER', 'GOAL_TITLE', 'GOAL_DESCRIPTION'
+)
+
+# Parse .stride-env-cache lines into Key/Value records for the bulk loader, as
+# the bash twin's filter_cache_records does. A record is a known name and one
+# complete quoted value, which can span lines; any other is left out, and a
+# "KEY=value" line inside a quoted title is never a record of its own. Lines that
+# end inside a quote give no records at all.
 function Get-EnvCacheRecords {
     param([string[]]$Lines)
     $records = New-Object System.Collections.Generic.List[object]
     if ($null -eq $Lines) { return @() }
-    $complete = "\A'(?:[^']|'\\'')*'\z"
-    $i = 0
-    while ($i -lt $Lines.Count) {
-        $start = ([string]$Lines[$i]).TrimStart()
-        $i++
-        if (-not $start -or $start -notmatch '^([^=]+)=(.*)$') { continue }
-        $key = $Matches[1]
-        $rest = $Matches[2]
-        $value = $rest.TrimEnd()
-        if ($value.StartsWith("'") -and $value -notmatch $complete) {
-            $joined = $rest
-            for ($j = $i; $j -lt $Lines.Count; $j++) {
-                $joined = $joined + "`n" + [string]$Lines[$j]
-                $candidate = $joined.TrimEnd()
-                if ($candidate -match $complete) {
-                    $value = $candidate
-                    $i = $j + 1
-                    break
-                }
-            }
+    $inq = $false
+    $esc = $false
+    $rec = ''
+    foreach ($raw in $Lines) {
+        $line = ([string]$raw).TrimEnd([char]13)
+        if ($inq) { $rec = $rec + "`n" + $line } else { $rec = $line }
+        foreach ($ch in $line.ToCharArray()) {
+            if ($inq) { if ($ch -eq [char]39) { $inq = $false } }
+            elseif ($esc) { $esc = $false }
+            elseif ($ch -eq [char]92) { $esc = $true }
+            elseif ($ch -eq [char]39) { $inq = $true }
         }
-        if (-not (Test-EnvCacheKey -Key $key)) { continue }
+        if ($inq) { continue }
+        $eq = $rec.IndexOf('=')
+        if ($eq -lt 1) { continue }
+        $key = $rec.Substring(0, $eq)
+        $value = $rec.Substring($eq + 1)
+        if ($script:StrideCacheKeys -cnotcontains $key) { continue }
+        if ($value -cnotmatch "\A'[^']*(?:'\\''[^']*)*'\z") { continue }
+        # git takes a base that starts with a dash as an option.
+        if ($key -ceq 'TASK_BASE_REF' -and $value.StartsWith("'-")) { continue }
         $records.Add([pscustomobject]@{ Key = $key; Value = (ConvertFrom-ShSingleQuoted -Value $value) })
+    }
+    if ($inq) {
+        [Console]::Error.WriteLine('stride-hook: env cache could not be read (unterminated quote); continuing without cached values')
+        return @()
     }
     return $records.ToArray()
 }
@@ -294,7 +418,9 @@ function New-HeartbeatBody {
 }
 
 # The production API URL and token from .stride_auth.md and nothing else: no
-# fallback to the tool input. Validated so a CR or LF never reaches a header.
+# fallback to the tool input, whose text a project can shape. Every request this
+# script makes takes them from here (D602), and a caller that gets an empty Url
+# or Token sends nothing. Validated so a CR or LF never reaches a header.
 function Read-HeartbeatAuth {
     $r = @{ Url = ''; Token = '' }
     $auth = Join-Path $ProjectDir '.stride_auth.md'
@@ -302,7 +428,7 @@ function Read-HeartbeatAuth {
     $url = ''
     $tok = ''
     foreach ($l in [IO.File]::ReadAllLines($auth)) {
-        if (-not $url -and $l -match '\*\*API URL:\*\*' -and $l -match 'https?://[A-Za-z0-9._:/-]+') { $url = $Matches[0] }
+        if (-not $url -and $l -match '\*\*API URL:\*\*' -and $l -match '`https?://[^`]*|https?://[^`<>)"\s]+') { $url = $Matches[0].TrimStart('`') }
         if (-not $tok -and $l -match '\*\*API Token:\*\*' -and $l -match '`([^`]+)`') { $tok = $Matches[1] }
     }
     if ($url.EndsWith('/')) { $url = $url.Substring(0, $url.Length - 1) }
@@ -313,6 +439,11 @@ function Read-HeartbeatAuth {
     if (($url -cmatch '^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._/-]*)?\z') -and
         (($url -cmatch '^https://') -or ($url -cmatch '^http://(localhost|127\.0\.0\.1)(:[0-9]+)?(/[A-Za-z0-9._/-]*)?\z'))) { $r.Url = $url }
     if ($tok -cmatch '^[A-Za-z0-9._~+/=-]+\z') { $r.Token = $tok }
+    if ($r.Url -like 'http://*' -and $PSVersionTable.PSVersion.Major -ge 6) {
+        # (D602) PowerShell 7 sends even a request to this computer through a
+        # proxy named in http_proxy; Windows PowerShell never does.
+        [System.Net.Http.HttpClient]::DefaultProxy = New-Object System.Net.WebProxy
+    }
     return $r
 }
 
@@ -321,14 +452,14 @@ function Read-HeartbeatAuth {
 function Write-HeartbeatLog {
     param([string]$Line)
     try {
-        $dir = Join-Path $ProjectDir '.stride'
+        $dir = Get-StrideDir
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $log = Join-Path $dir 'heartbeat.log'
         if ((Test-Path -LiteralPath $log -PathType Leaf) -and ((Get-Item -LiteralPath $log).Length -gt 65536)) {
-            Move-Item -Force -LiteralPath $log -Destination "$log.1"
+            Move-StrideStateFile -Tmp $log -Dest "$log.1"
         }
         $ts = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
-        [IO.File]::AppendAllText($log, "$ts $Line`n")
+        $null = Write-StrideStateFile -Dest $log -Text "$ts $Line`n" -Append
     } catch { }
 }
 
@@ -343,14 +474,8 @@ function Test-HeartbeatStopCode {
 # temp file and moved so a reader never sees half a line.
 function Write-HeartbeatNotice {
     param([string]$TaskId, [string]$ClaimId, [string]$Code)
-    $dir = Join-Path $ProjectDir '.stride'
-    $tmp = Join-Path $dir ('.heartbeat-notice.' + [guid]::NewGuid().ToString('N'))
-    try {
-        [IO.File]::WriteAllText($tmp, "${TaskId}:${ClaimId} $Code`n")
-        Move-Item -Force -LiteralPath $tmp -Destination (Join-Path $dir '.heartbeat-notice')
-    } catch {
-        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
-    }
+    $dir = Get-StrideDir
+    $null = Write-StrideStateFile -Dest (Join-Path $dir '.heartbeat-notice') -Text "${TaskId}:${ClaimId} $Code`n"
 }
 
 # (W3189) The one line the PostToolUse heartbeat prints for a stop notice: exit
@@ -366,7 +491,7 @@ function Get-HeartbeatStopJson {
 # env cache still names the same task:claim pair, else dropped. Runs before the
 # due check and whatever STRIDE_LIVE_REPORTING says.
 function Invoke-HeartbeatNoticeDelivery {
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $notice = Join-Path $dir '.heartbeat-notice'
     if (-not (Test-Path -LiteralPath $notice -PathType Leaf)) { return }
     $taken = Join-Path $dir ('.heartbeat-notice-taken.' + $PID)
@@ -406,7 +531,7 @@ function Send-StrideHeartbeat {
 function Invoke-StrideActivityPost {
     param([string]$TaskId, [string]$ClaimId, [string]$Body, [string]$Url, [string]$Token, [string]$Label = '',
         [switch]$NoNotice, [int]$TimeoutSec = 2)
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $who = if ($Label) { "task=$TaskId step=$Label" } else { "task=$TaskId" }
     $code = '000'
     $text = ''
@@ -460,15 +585,16 @@ function Invoke-StrideActivityPost {
         }
     } elseif ($code -eq '404') {
         $marker = Join-Path $dir '.heartbeat-404'
-        if (-not (Test-Path -LiteralPath $marker)) {
-            try { [IO.File]::WriteAllText($marker, '') } catch { }
+        # Test-Path calls a link to nothing an existing file.
+        if (-not (Test-Path -LiteralPath $marker) -or (Test-StrideLink -Path $marker)) {
+            $null = Write-StrideStateFile -Dest $marker -Text ''
             $e404 = if ($err) { $err } else { 'not_found' }
             Write-HeartbeatLog "$who http=404 error=$e404 (logged once)"
         }
     } elseif ($code -eq '409') {
         # (W3189) The three claim-gone codes also leave a stop notice.
         if ((-not $NoNotice) -and (Test-HeartbeatStopCode -Code $err)) { Write-HeartbeatNotice -TaskId $TaskId -ClaimId $ClaimId -Code $err }
-        try { [IO.File]::WriteAllText((Join-Path $dir '.heartbeat-stopped'), "${TaskId}:${ClaimId}`n") } catch { }
+        $null = Write-StrideStateFile -Dest (Join-Path $dir '.heartbeat-stopped') -Text "${TaskId}:${ClaimId}`n"
         $e409 = if ($err) { $err } else { 'conflict' }
         Write-HeartbeatLog "$who http=409 error=$e409 stopped"
     } elseif ($transport) {
@@ -505,7 +631,7 @@ function Get-StrideSessionKey {
     if (Test-StrideSessionIdOk -Id $envId) {
         $key = Get-StrideSha256Hex -Text $envId
     } else {
-        $file = Join-Path (Join-Path $ProjectDir '.stride') '.session-key'
+        $file = Join-Path (Get-StrideDir) '.session-key'
         if (Test-Path -LiteralPath $file -PathType Leaf) {
             try { $key = ([IO.File]::ReadAllText($file) -split "`n")[0] } catch { $key = '' }
             if ($key.EndsWith("`r")) { $key = $key.Substring(0, $key.Length - 1) }
@@ -531,7 +657,7 @@ function Send-StrideSessionSignal {
     param([string]$Key, [string]$Activity)
     if ($Key -cnotmatch '^[0-9a-f]{64}\z') { return }
     if ($Activity -cne 'after_review' -and $Activity -cne 'after_goal') { $Activity = '' }
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $auth = Read-HeartbeatAuth
     if (-not $auth.Url -or -not $auth.Token) { return }
     $cache = Read-HeartbeatCache
@@ -601,7 +727,7 @@ function Write-HeartbeatStamp {
     try {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         [IO.File]::WriteAllText($tmp, "$Value`n")
-        Move-Item -Force -LiteralPath $tmp -Destination $Stamp
+        Move-StrideStateFile -Tmp $tmp -Dest $Stamp
         return $true
     } catch {
         Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
@@ -614,7 +740,7 @@ function Write-HeartbeatStamp {
 # heartbeat child never shares them.
 function Start-HeartbeatChild {
     param([string[]]$ChildArgs, [string]$Name = 'heartbeat-child')
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $sp = @{
         FilePath               = (Get-Process -Id $PID).Path
         ArgumentList           = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
@@ -623,6 +749,9 @@ function Start-HeartbeatChild {
         RedirectStandardError  = (Join-Path $dir ('.' + $Name + '.err'))
     }
     if ($env:OS -eq 'Windows_NT') { $sp.WindowStyle = 'Hidden' }
+    # (D602) Start-Process opens these two itself, and would follow a link.
+    Remove-StrideLink -Path $sp.RedirectStandardOutput
+    Remove-StrideLink -Path $sp.RedirectStandardError
     Start-Process @sp | Out-Null
 }
 
@@ -713,7 +842,7 @@ function Read-StrideWorkflowSteps {
 # commas, or '': the bash twin's stride_step_skipped_events, byte for byte. One
 # per workflow_steps entry with dispatched false whose name is an accepted step,
 # in payload order, at most 19; keys step, state, reason_code (one of the six
-# codes only), reason (a string only, cut to 200 code points).
+# codes only), reason (a string only, cut by Get-StrideWordCut).
 function Get-StrideSkippedStepEvents {
     param([string]$Path)
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
@@ -726,7 +855,12 @@ function Get-StrideSkippedStepEvents {
         if ($null -eq $r.Name -or -not ($script:StrideStepEventNames -ccontains $r.Name)) { continue }
         $ev = '{"step":"' + $r.Name + '","state":"skipped"'
         if ($null -ne $r.Code -and ($script:StrideStepReasonCodes -ccontains $r.Code)) { $ev += ',"reason_code":"' + $r.Code + '"' }
-        if ($null -ne $r.Reason) { $ev += ',"reason":' + (ConvertTo-StrideJsonString -Text (Get-StrideCodePointPrefix -Text $r.Reason -Max 200)) }
+        if ($null -ne $r.Reason) {
+            # (D602) Left out when no whole word fits: half a secret would pass
+            # the server's redaction.
+            $cut = Get-StrideWordCut -Text $r.Reason
+            if ($cut -or -not $r.Reason) { $ev += ',"reason":' + (ConvertTo-StrideJsonString -Text $cut) }
+        }
         [void]$events.Add($ev + '}')
     }
     return ($events -join ',')
@@ -734,15 +868,14 @@ function Get-StrideSkippedStepEvents {
 
 # (W3273) Creates the sent marker for step $Step of task $TaskId, claim
 # $ClaimId; $false when it already exists, so of two racing tool calls only one
-# sends the step. CreateNew fails on an existing name, a planted link included.
+# sends the step. A planted link counts as existing.
 function New-StrideStepMarker {
     param([string]$TaskId, [string]$ClaimId, [string]$Step)
     try {
-        $dir = Join-Path $ProjectDir '.stride'
+        $dir = Get-StrideDir
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $m = Join-Path $dir ('.step-sent.' + $TaskId + '.' + $ClaimId + '.' + $Step)
-        [IO.File]::Open($m, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
-        return $true
+        return (New-StrideStateFile -Path $m)
     } catch { return $false }
 }
 
@@ -804,7 +937,7 @@ function Get-StrideStepPair {
     if ($c.TaskId -notmatch '^[0-9]{1,18}\z' -or $c.ClaimId -notmatch '^[0-9]{1,18}\z') { return $null }
     if ($Want -and $Want -cne $c.TaskId) { return $null }
     if ($WantClaim -and $WantClaim -cne $c.ClaimId) { return $null }
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $pair = $c.TaskId + ':' + $c.ClaimId
     $files = @('.heartbeat-stopped', '.heartbeat-completed')
     if ($Review) { $files = @('.heartbeat-stopped') }
@@ -857,7 +990,7 @@ function Send-StrideStepChild {
 function Invoke-StrideStepClaim {
     param([string]$TaskId, [string]$ClaimId)
     if ($TaskId -notmatch '^[0-9]{1,18}\z' -or $ClaimId -notmatch '^[0-9]{1,18}\z') { return }
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     if (Test-Path -LiteralPath $dir -PathType Container) {
         $keep = '.step-sent.' + $TaskId + '.' + $ClaimId + '.'
         foreach ($m in [IO.Directory]::GetFiles($dir, '.step-sent.*')) {
@@ -919,16 +1052,16 @@ function ConvertTo-StrideOutcomeMs {
     return $v
 }
 
-# The failing command as an outcome sends it, the bash twin's jq cut: a line
-# over 200 code points keeps its first 200 back to the end of the last whole
+# A failing command or a skip reason as an event sends it, the bash twin's
+# word_cut: a text over 200 code points keeps its first 200 back to the end of the last whole
 # word in them (a word being a run with no space, tab, CR or LF), so a token
 # straddling the cut is dropped whole rather than sent in part, where the
 # server's redaction could no longer recognise it. '' when no whole word is left.
-function Get-StrideOutcomeCommand {
-    param([string]$Command)
-    $p = Get-StrideCodePointPrefix -Text $Command -Max 200
-    if ($p.Length -lt $Command.Length) {
-        if ($Command.Substring($p.Length, 1) -cnotmatch '^[ \t\r\n]') { $p = $p -creplace '[^ \t\r\n]+\z', '' }
+function Get-StrideWordCut {
+    param([string]$Text)
+    $p = Get-StrideCodePointPrefix -Text $Text -Max 200
+    if ($p.Length -lt $Text.Length) {
+        if ($Text.Substring($p.Length, 1) -cnotmatch '^[ \t\r\n]') { $p = $p -creplace '[^ \t\r\n]+\z', '' }
         $p = $p -creplace '[ \t\r\n]+\z', ''
     }
     return $p
@@ -944,7 +1077,7 @@ function New-StrideHookOutcomeEvent {
     if ($State -ceq 'failed') {
         if ($TimedOut) { $ev += ',"reason_code":"timed_out"' }
         $cut = ''
-        if ($Command) { $cut = Get-StrideOutcomeCommand -Command $Command }
+        if ($Command) { $cut = Get-StrideWordCut -Text $Command }
         if ($cut) { $ev += ',"failed_command":' + (ConvertTo-StrideJsonString $cut) }
     }
     return $ev + '}'
@@ -956,16 +1089,12 @@ function New-StrideHookOutcomeEvent {
 # unusable, and then nothing is posted.
 function New-StrideHookAttempt {
     param([string]$TaskId, [string]$ClaimId, [string]$Hook)
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     try { New-Item -ItemType Directory -Force -Path $dir | Out-Null } catch { return '' }
     for ($n = 1; $n -le 999; $n++) {
         $f = Join-Path $dir ('.hook-attempt.' + $TaskId + '.' + $ClaimId + '.' + $Hook + '.' + $n)
-        try {
-            [IO.File]::Open($f, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
-            return [string]$n
-        } catch {
-            if (-not (Test-Path -LiteralPath $f)) { return '' }
-        }
+        if (New-StrideStateFile -Path $f) { return [string]$n }
+        if (-not (Test-Path -LiteralPath $f) -and -not (Test-StrideLink -Path $f)) { return '' }
     }
     return ''
 }
@@ -1101,7 +1230,7 @@ function Invoke-StrideAgentStep {
     if (-not (Test-Path -LiteralPath $EnvCache -PathType Leaf)) { return }
     $c = Read-HeartbeatCache
     if ($c.TaskId -notmatch '^[0-9]{1,18}\z' -or $c.ClaimId -notmatch '^[0-9]{1,18}\z') { return }
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $pair = $c.TaskId + ':' + $c.ClaimId
     foreach ($f in @('.heartbeat-stopped', '.heartbeat-completed')) {
         $pf = Join-Path $dir $f
@@ -1172,7 +1301,7 @@ function Invoke-StrideHeartbeat {
     param([string]$Activity = '')
     if (-not (Test-Path -LiteralPath $StrideMd -PathType Leaf)) { return }
     if (Test-StrideLiveReportingEnvOff) { return }
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $stamp = Join-Path $dir '.heartbeat-last'
     $sstamp = Join-Path $dir '.session-signal-last'
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -1254,7 +1383,7 @@ function Write-StrideUserWaitFile {
     try {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
         [IO.File]::WriteAllText($tmp, "$Text`n")
-        Move-Item -Force -LiteralPath $tmp -Destination $Path
+        Move-StrideStateFile -Tmp $tmp -Dest $Path
         return $true
     } catch {
         Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
@@ -1304,6 +1433,7 @@ function Lock-StrideUserWait {
     $prev = ''
     $same = 0
     for ($i = 0; $i -lt 150; $i++) {
+        Remove-StrideLink -Path $Path
         try {
             $fs = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
             try {
@@ -1327,7 +1457,7 @@ function Lock-StrideUserWait {
 function Sync-StrideUserWait {
     param([string]$TaskId, [string]$ClaimId, [string]$Delay = '0')
     if ($TaskId -notmatch '^[0-9]{1,18}\z' -or $ClaimId -notmatch '^[0-9]{1,18}\z') { return }
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $pair = $TaskId + '.' + $ClaimId
     $prefix = '.user-wait.' + $pair + '.'
     $on = Join-Path $dir ('.user-wait-on.' + $pair)
@@ -1420,7 +1550,7 @@ function Start-StrideUserWaitSync {
     param([string]$TaskId, [string]$ClaimId, [string]$Delay)
     # Output files of its own, so parallel workers never share them. Those of
     # earlier workers go first; Windows keeps the ones still in use.
-    Remove-StrideUserWaitRecords -Dir (Join-Path $ProjectDir '.stride') -Prefix '.user-wait-child.'
+    Remove-StrideUserWaitRecords -Dir (Get-StrideDir) -Prefix '.user-wait-child.'
     Start-HeartbeatChild -ChildArgs @('user-wait-sync', $TaskId, $ClaimId, $Delay) `
         -Name ('user-wait-child.' + [guid]::NewGuid().ToString('N'))
 }
@@ -1432,7 +1562,7 @@ function Invoke-StrideUserWait {
     $events = @('PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'SubagentStop', 'UserPromptSubmit', 'SessionEnd')
     if ($Mode -ceq 'start') { $events = @('Notification', 'PreToolUse') }
     if ($events -cnotcontains $EventName) { return }
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     if ($Mode -ceq 'end') {
         # Nothing open, the usual case: leave before the input is parsed or the cache read.
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
@@ -1570,7 +1700,7 @@ function Write-StrideSessionKey {
     if (-not $sid) { $sid = [string]$env:CLAUDE_SESSION_ID }
     if (-not (Test-StrideSessionIdOk -Id $sid)) { return }
     $key = Get-StrideSha256Hex -Text $sid
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $file = Join-Path $dir '.session-key'
     if (Test-Path -LiteralPath $file -PathType Leaf) {
         $old = ''
@@ -1581,7 +1711,7 @@ function Write-StrideSessionKey {
     try {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         [IO.File]::WriteAllText($tmp, "$key`n")
-        Move-Item -Force -LiteralPath $tmp -Destination $file
+        Move-StrideStateFile -Tmp $tmp -Dest $file
     } catch {
         Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
     }
@@ -2253,15 +2383,8 @@ function Save-CanonicalResponse {
     # A truncated blob must never overwrite a good file — only persist valid JSON.
     try { $null = $payloadStr | ConvertFrom-Json } catch { return }
 
-    try {
-        $dir = Split-Path -Parent $ResponseFile
-        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
-            New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        }
-        Set-Content -LiteralPath $ResponseFile -Value $payloadStr -NoNewline -Encoding UTF8
-    } catch {
-        # Best-effort — an unwritten file just falls back to the stdout parse.
-    }
+    # Best-effort — an unwritten file just falls back to the stdout parse.
+    $null = Write-StrideStateFile -Dest $ResponseFile -Text $payloadStr
 }
 
 # THIS call's payload only — the mirror of the bash twin's Tier 1, and
@@ -2544,7 +2667,7 @@ function Write-TaskFile {
         [Console]::Error.WriteLine('stride-hook: the claimed task text could not be isolated; no task file written')
         return
     }
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $dest = Join-Path $dir (".task-{0}.json" -f $stem)
     if ((Test-Path -LiteralPath $dest) -and -not (Test-Path -LiteralPath $dest -PathType Leaf)) {
         [Console]::Error.WriteLine('stride-hook: the task-file path exists and is not a regular file; no task file written')
@@ -2557,7 +2680,7 @@ function Write-TaskFile {
         }
         $_tmp = Join-Path $dir ("task-file.{0}.tmp" -f ([System.IO.Path]::GetRandomFileName()))
         [System.IO.File]::WriteAllText($_tmp, $Text + "`n", (New-Object System.Text.UTF8Encoding $false))
-        Move-Item -LiteralPath $_tmp -Destination $dest -Force -ErrorAction Stop
+        Move-StrideStateFile -Tmp $_tmp -Dest $dest
     } catch {
         [Console]::Error.WriteLine('stride-hook: the task file could not be written or renamed into place; no task file written')
         if ($_tmp -and (Test-Path -LiteralPath $_tmp)) {
@@ -3056,14 +3179,11 @@ function Invoke-TaskAttachmentDownload {
     }
     if (-not (Test-AttachmentDirOk $tdir)) { return }
 
-    # The URL and token come from .stride_auth.md ONLY. Both resolvers fall
-    # back to text in the intercepted $Command, which is right for the
-    # changed_files upload but not here, so this scope hides it from them.
-    # Plain http is allowed only for a loopback API URL; anything else, or no
-    # token, fetches nothing.
-    $Command = ''
-    $api = ([string](Resolve-StrideApiUrl)).TrimEnd('/')
-    $token = [string](Resolve-StrideApiToken)
+    # The URL and token come from .stride_auth.md only. Plain http is allowed
+    # only for a loopback API URL; anything else, or no token, fetches nothing.
+    $auth = Read-HeartbeatAuth
+    $api = $auth.Url
+    $token = $auth.Token
     $apiOk = $false
     if ($api -cmatch '\Ahttps://.') { $apiOk = $true }
     elseif ($api -cmatch '\Ahttp://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]*)?\z') { $apiOk = $true }
@@ -3586,7 +3706,7 @@ if ($HookName -eq 'before_doing') {
             }
 
                 # (D494, a port of stride D280) Every value is server-supplied
-                # and the bash twin SOURCES this file: flatten line terminators,
+                # and the bash twin reads this file too: flatten line terminators,
                 # then single-quote escape exactly as bash's sq_escape does. The
                 # loader below unquotes with ConvertFrom-ShSingleQuoted. A field
                 # the server left out is an empty value, as in the bash twin.
@@ -3617,7 +3737,12 @@ if ($HookName -eq 'before_doing') {
                 # Identity lines ONLY — overwriting the whole cache here also
                 # strips any inherited TASK_BASE_REF / TASK_DIRTY_BASELINE /
                 # TASK_BASE_REF_TRUSTED from a previous task window.
-                $cacheLines | Set-Content -Path $EnvCache -Encoding UTF8
+                $null = Write-StrideStateFile -Dest $EnvCache -Text (($cacheLines -join "`n") + "`n")
+                if (-not (Test-StrideDirOk)) {
+                    # The claim's own commands still get its values, from these lines.
+                    $script:ClaimCacheLines = $cacheLines
+                    [Console]::Error.WriteLine('stride-hook: .stride is a link or not a folder, so it is not used and nothing is recorded')
+                }
             } elseif (Test-Path $EnvCache) {
                 # (W1086/D142) No parseable response and no usable persisted file:
                 # keep the existing TASK_ identity lines (a later completion can
@@ -3628,7 +3753,7 @@ if ($HookName -eq 'before_doing') {
                 # a claim.
                 $preserved = @(Get-Content $EnvCache -Encoding UTF8 | Where-Object { $_ -notmatch '^TASK_BASE_REF=' -and $_ -notmatch '^TASK_BASE_REF_TRUSTED=' -and $_ -notmatch '^TASK_DIRTY_BASELINE=' -and $_ -notmatch '^TASK_CLAIM_ID=' })
                 if ($preserved.Count -gt 0) {
-                    $preserved | Set-Content -Path $EnvCache -Encoding UTF8
+                    $null = Write-StrideStateFile -Dest $EnvCache -Text (($preserved -join "`n") + "`n")
                 } else {
                     Remove-Item -Force $EnvCache -ErrorAction SilentlyContinue
                 }
@@ -3692,51 +3817,14 @@ if ($HookName -eq 'before_doing') {
 [System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', $null, 'Process')
 
 # Load cached env vars if available (all hooks benefit from this)
-if (Test-Path $EnvCache) {
+if ($script:ClaimCacheLines -or (Test-Path $EnvCache)) {
+    $cacheText = $script:ClaimCacheLines
+    if (-not $cacheText) { $cacheText = @(Get-Content $EnvCache -Encoding UTF8) }
     # (D494) Unquote exactly, joining a value the bash twin quoted across
-    # lines; a bare legacy value passes through. Last write wins, as before.
-    foreach ($rec in (Get-EnvCacheRecords -Lines @(Get-Content $EnvCache -Encoding UTF8))) {
+    # lines. (D602) Only known names, each with one complete quoted value.
+    foreach ($rec in (Get-EnvCacheRecords -Lines $cacheText)) {
         [System.Environment]::SetEnvironmentVariable($rec.Key, $rec.Value, 'Process')
     }
-}
-
-# Helper: resolve the Stride API base URL for the changed_files upload.
-# Primary source is $ProjectDir/.stride_auth.md (the same file the agent reads)
-# — its `**API URL:**` line. Falls back to a literal URL in the intercepted
-# $Command for back-compat when the auth file is absent. Mirror of
-# stride-hook.sh:resolve_stride_api_url.
-function Resolve-StrideApiUrl {
-    $url = ''
-    $authPath = Join-Path $ProjectDir '.stride_auth.md'
-    if (Test-Path $authPath) {
-        foreach ($line in (Get-Content -Path $authPath)) {
-            if ($line -match '\*\*API URL:\*\*' -and $line -match '(https?://[A-Za-z0-9._:/-]+)') {
-                $url = $Matches[1]; break
-            }
-        }
-    }
-    if (-not $url -and $Command -match '(https?://[A-Za-z0-9._-]+(:[0-9]+)?)') { $url = $Matches[1] }
-    return $url
-}
-
-# Helper: resolve the Stride API bearer token for the changed_files upload.
-# Primary source is the production `**API Token:**` line in
-# $ProjectDir/.stride_auth.md — deliberately NOT the `**Local API Token:**`
-# line (the `**API Token:**` pattern does not match `**Local API Token:**`).
-# Falls back to a literal `Bearer <token>` in the intercepted $Command. Never
-# logs the token. Mirror of stride-hook.sh:resolve_stride_api_token.
-function Resolve-StrideApiToken {
-    $token = ''
-    $authPath = Join-Path $ProjectDir '.stride_auth.md'
-    if (Test-Path $authPath) {
-        foreach ($line in (Get-Content -Path $authPath)) {
-            if ($line -match '\*\*API Token:\*\*' -and $line -match '`([^`]+)`') {
-                $token = $Matches[1]; break
-            }
-        }
-    }
-    if (-not $token -and $Command -match 'Bearer\s+([A-Za-z0-9._+/=-]+)') { $token = $Matches[1] }
-    return $token
 }
 
 # (W2994, a port of stride W2993) Should this completion send no diff at all?
@@ -3786,6 +3874,9 @@ function Invoke-ChangedFilesUpload {
     $snapshotPath = Join-Path $ProjectDir '.stride-changed-files.json'
     $httpCode = '000'
     try {
+        # (D602) What a link of that name points at is never read as the diff.
+        if (Test-StrideLink -Path $snapshotPath) { throw 'the snapshot is a link' }
+        if (-not (Test-StrideDirOk)) { throw '.stride is not used' }
         $bytes = [System.IO.File]::ReadAllBytes($snapshotPath)
         # D67: defensively strip the hook's OWN root artifacts from the snapshot
         # before upload. The bash capture already excludes them, but this ps1
@@ -3820,11 +3911,16 @@ function Invoke-ChangedFilesUpload {
             }
             $filtered = @($entries | Where-Object {
                 $p = $_.path
-                if ($p -eq '.stride-diff-upload-state' -or $p -eq '.stride-changed-files.json') { return $false }
+                if ($p -eq '.stride-env-cache' -or $p -eq '.stride-diff-upload-state' -or $p -eq '.stride-changed-files.json') { return $false }
                 # (W1609) Hard-exclude the whole root .stride/ state directory
                 # (orchestrator marker, the .last-api-response.json capture) —
                 # mirrors stride-hook.sh's `$0 !~ /^\.stride\//`.
                 if ($p -match '^\.stride/') { return $false }
+                # (D602) The credentials file at any depth, in any letter case. git
+                # quotes a path with special characters, so a quote may follow it.
+                if ($p -match '(^"?|/)\.stride_auth\.md"?\z') { return $false }
+                # And under another name, which a link can give it.
+                if ($Token -and ([string]$_.diff).Contains($Token)) { return $false }
                 if ($baselineMap.ContainsKey($p)) {
                     # (D142) Committed-range override: a path the task's commits
                     # contain is task work by definition — never baseline-excluded.
@@ -3839,18 +3935,16 @@ function Invoke-ChangedFilesUpload {
                 return $true
             })
             if ($filtered.Count -ne $entries.Count) {
-                # Pipe (not -InputObject) so an array is not double-wrapped into
-                # [[...]]; guard the empty case explicitly because piping zero
-                # items emits nothing rather than `[]`.
-                if ($filtered.Count -eq 0) {
-                    $filteredJson = '[]'
-                } else {
-                    $filteredJson = $filtered | ConvertTo-Json -Depth 10 -Compress -AsArray
-                }
+                # One entry at a time: -AsArray does not exist in Windows
+                # PowerShell 5.1, where it threw and the unfiltered snapshot went out.
+                $filteredJson = '[' + (@($filtered | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 10 -Compress }) -join ',') + ']'
                 $bytes = [System.Text.Encoding]::UTF8.GetBytes($filteredJson)
             }
         } catch {
-            # Snapshot not parseable as the expected array — keep the raw bytes.
+            # Snapshot not parseable as the expected array — keep the raw bytes,
+            # (D602) but never when they may hold the credentials file.
+            $raw = [System.Text.Encoding]::UTF8.GetString($bytes)
+            if ($raw -match '\.stride_auth\.md' -or ($Token -and $raw.Contains($Token))) { throw }
         }
         $b64 = [System.Convert]::ToBase64String($bytes)
         $body = @{ changed_files = @{ encoding = 'base64'; data = $b64 } } |
@@ -3861,7 +3955,7 @@ function Invoke-ChangedFilesUpload {
             -Body $body `
             -ContentType 'application/json' `
             -Headers @{ Authorization = "Bearer $Token" } `
-            -UseBasicParsing -TimeoutSec 10
+            -UseBasicParsing -TimeoutSec 30 -MaximumRedirection 0 -ErrorAction Stop
         $httpCode = "$([int]$resp.StatusCode)"
     } catch {
         # A non-2xx response throws a WebException carrying the real status
@@ -3896,12 +3990,9 @@ function Invoke-ChangedFilesUpload {
 # untracked in the project root alongside the other .stride artifacts).
 function Write-DiffUploadState {
     param([string]$TaskId, [string]$HttpCode)
-    try {
-        Set-Content -Path (Join-Path $ProjectDir '.stride-diff-upload-state') `
-            -Value "task_id=$TaskId`nhttp_code=$HttpCode" -Encoding UTF8
-    } catch {
-        # Best-effort: a failed state write must never block the hook.
-    }
+    # Best-effort: a failed state write must never block the hook.
+    $null = Write-StrideStateFile -Dest (Join-Path $ProjectDir '.stride-diff-upload-state') `
+        -Text "task_id=$TaskId`nhttp_code=$HttpCode`n"
 }
 
 # (D127) Resolve the authoritative task id for the CURRENT completion from the
@@ -3921,11 +4012,9 @@ function Get-TaskIdFromCommand {
 }
 
 # Fire-and-forget upload of the per-file diff snapshot to the Stride server.
-# Mirror of stride-hook.sh's finalize_after_doing PUT path. URL and token are
-# resolved by Resolve-StrideApiUrl / Resolve-StrideApiToken — preferring
-# $ProjectDir/.stride_auth.md so the upload works whether the agent's completion
-# curl used literal values or shell variables, with the $Command literal
-# extraction kept as a back-compat fallback. Silently no-ops if any prerequisite
+# Mirror of stride-hook.sh's finalize_after_doing PUT path. The URL and token
+# come from .stride_auth.md only (Read-HeartbeatAuth), never from the agent's
+# command (D602). Silently no-ops if any prerequisite
 # is missing (snapshot file, URL, token, TASK_ID) so behavior degrades to the
 # legacy on-disk-only snapshot.
 function Invoke-FinalizeAfterDoing {
@@ -3950,8 +4039,9 @@ function Invoke-FinalizeAfterDoing {
     }
     if (-not (Test-Path $snapshotPath)) { return }
 
-    $apiBase = Resolve-StrideApiUrl
-    $token = Resolve-StrideApiToken
+    $auth = Read-HeartbeatAuth
+    $apiBase = $auth.Url
+    $token = $auth.Token
     if (-not $apiBase -or -not $token -or -not $taskId) { return }
 
     $httpCode = Invoke-ChangedFilesUpload -TaskId $taskId -ApiBase $apiBase -Token $token
@@ -4002,7 +4092,7 @@ function Invoke-FinalizeBeforeDoing {
         # (D494) Quoted like the bash twin's finalize_before_doing, so both
         # twins write the same cache; the loader unquotes them exactly.
         $newLines = $preserved + ("TASK_BASE_REF=" + (ConvertTo-ShSingleQuoted -Value "$baseRef")) + "TASK_BASE_REF_TRUSTED='1'" + ("TASK_DIRTY_BASELINE=" + (ConvertTo-ShSingleQuoted -Value "$dirtyBaselineB64"))
-        $newLines | Set-Content -Path $EnvCache -Encoding UTF8
+        $null = Write-StrideStateFile -Dest $EnvCache -Text (($newLines -join "`n") + "`n")
         [System.Environment]::SetEnvironmentVariable('TASK_BASE_REF', $baseRef, 'Process')
         [System.Environment]::SetEnvironmentVariable('TASK_BASE_REF_TRUSTED', '1', 'Process')
         [System.Environment]::SetEnvironmentVariable('TASK_DIRTY_BASELINE', $dirtyBaselineB64, 'Process')
@@ -4052,8 +4142,9 @@ function Invoke-SelfHealChangedFilesUpload {
     }
     if ($stateTask -eq $taskId -and $stateCode -match '^2') { return }
 
-    $apiBase = Resolve-StrideApiUrl
-    $token = Resolve-StrideApiToken
+    $auth = Read-HeartbeatAuth
+    $apiBase = $auth.Url
+    $token = $auth.Token
     if (-not $apiBase -or -not $token) { return }
 
     $httpCode = Invoke-ChangedFilesUpload -TaskId $taskId -ApiBase $apiBase -Token $token
@@ -4066,11 +4157,8 @@ function Invoke-SelfHealChangedFilesUpload {
     # unchanged and the completion still succeeds.
     if ($httpCode -notmatch '^2') {
         [Console]::Error.WriteLine("stride-hook: CHANGED_FILES UPLOAD UNRESOLVED for task $taskId (HTTP $httpCode) after the before_review retry — the review will show NO file diffs. Re-run the changed_files PUT to recover.")
-        try {
-            Add-Content -Path (Join-Path $ProjectDir '.stride-diff-upload-state') -Value 'unresolved=yes' -Encoding UTF8
-        } catch {
-            # Best-effort: a failed marker write must never block the hook.
-        }
+        # Best-effort: a failed marker write must never block the hook.
+        $null = Write-StrideStateFile -Dest (Join-Path $ProjectDir '.stride-diff-upload-state') -Text "unresolved=yes`n" -Append
     }
 }
 
@@ -4576,13 +4664,13 @@ function Write-LoopState {
     }
     $_tmp = $null
     try {
-        $_dir = Join-Path $ProjectDir '.stride'
+        $_dir = Get-StrideDir
         if (-not (Test-Path -LiteralPath $_dir)) {
             New-Item -ItemType Directory -Force -Path $_dir -ErrorAction Stop | Out-Null
         }
         $_tmp = Join-Path $_dir ("loop-state.{0}.tmp" -f ([System.IO.Path]::GetRandomFileName()))
         [System.IO.File]::WriteAllText($_tmp, $Json + "`n")
-        Move-Item -LiteralPath $_tmp -Destination $LoopStateFile -Force -ErrorAction Stop
+        Move-StrideStateFile -Tmp $_tmp -Dest $LoopStateFile
     } catch {
         # Swallowed — never fatal to the completion — but announced on stderr,
         # so a persistently unwritable .stride/ is visible rather than silent.
@@ -4604,13 +4692,13 @@ function Write-CompletedClaim {
     $id = ''
     try { $id = [string]$Payload.data.id } catch { $id = '' }
     if ($id -cne $c.TaskId) { return }
-    $dir = Join-Path $ProjectDir '.stride'
+    $dir = Get-StrideDir
     $file = Join-Path $dir '.heartbeat-completed'
     $tmp = $file + '.' + [guid]::NewGuid().ToString('N')
     try {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         [IO.File]::WriteAllText($tmp, ($c.TaskId + ':' + $c.ClaimId + "`n"))
-        Move-Item -Force -LiteralPath $tmp -Destination $file
+        Move-StrideStateFile -Tmp $tmp -Dest $file
     } catch {
         Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
     }
@@ -4838,15 +4926,14 @@ function Set-AfterGoalEnv {
 
     if ($null -ne $agEnv -and ($agEnv -is [PSCustomObject])) {
         foreach ($prop in $agEnv.PSObject.Properties) {
-            # (D494) A key that is not a plain variable name is never exported
-            # or written: keys sit outside the quotes in a file bash sources.
+            # (D494) A name the cache may not hold is never exported or written.
             if (-not (Test-EnvCacheKey -Key $prop.Name)) { continue }
             $val = if ($null -eq $prop.Value) { '' } else { [string]$prop.Value }
             [System.Environment]::SetEnvironmentVariable($prop.Name, $val, 'Process')
             # (W1612) Persist to the env cache so the agent's SEPARATE follow-up
             # PATCH /api/tasks/:goal_id/after_goal process (which does NOT inherit
             # this hook's process env) can read GOAL_* too.
-            Add-Content -Path $EnvCache -Value ("{0}={1}" -f $prop.Name, (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value $val))) -Encoding UTF8
+            $null = Write-StrideStateFile -Append -Dest $EnvCache -Text (("{0}={1}" -f $prop.Name, (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value $val))) + "`n")
         }
     }
 
@@ -4866,7 +4953,7 @@ function Set-AfterGoalEnv {
         }
         if ($null -ne $parentId -and "$parentId") {
             [System.Environment]::SetEnvironmentVariable('GOAL_ID', "$parentId", 'Process')
-            Add-Content -Path $EnvCache -Value ("GOAL_ID={0}" -f (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value "$parentId"))) -Encoding UTF8
+            $null = Write-StrideStateFile -Append -Dest $EnvCache -Text (("GOAL_ID={0}" -f (ConvertTo-ShSingleQuoted -Value (ConvertTo-FlatEnvValue -Value "$parentId"))) + "`n")
         }
     }
 }
@@ -4898,8 +4985,9 @@ function Invoke-AfterGoalDetectionViaApi {
     $taskId = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process')
     if (-not $taskId) { return }
 
-    $apiBase = Resolve-StrideApiUrl
-    $token = Resolve-StrideApiToken
+    $auth = Read-HeartbeatAuth
+    $apiBase = $auth.Url
+    $token = $auth.Token
     if (-not $apiBase -or -not $token) { return }
 
     $resp = $null
@@ -4908,7 +4996,7 @@ function Invoke-AfterGoalDetectionViaApi {
             -Uri "$apiBase/api/tasks/$taskId/after_goal_status" `
             -Method Get `
             -Headers @{ Authorization = "Bearer $token" } `
-            -UseBasicParsing -SkipHttpErrorCheck -TimeoutSec 10
+            -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 -ErrorAction Stop
     } catch {
         return
     }

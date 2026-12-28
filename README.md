@@ -195,7 +195,7 @@ Contains your API credentials (never commit this file):
 - **User Email:** `your-email@example.com`
 ```
 
-Beyond authenticating your own API calls, the `after_doing` hook reads this file (v2.13.0+, D54) as the **primary** source for the URL + token of the fire-and-forget `changed_files` snapshot PUT — matching the production `**API Token:**` line, never `**Local API Token:**`, and falling back to credentials parsed from the intercepted completion command. This makes the snapshot upload work even when your completion curl uses `$STRIDE_API_URL` / `$STRIDE_API_TOKEN` shell variables. The token is never logged.
+Beyond authenticating your own API calls, the hooks take the URL and token of every request they make themselves from this file only (v2.58.0+), and never from the text of a command. They read the production `**API Token:**` line, never `**Local API Token:**`. Without both lines nothing is sent, the `changed_files` diff included. The URL must be `https`, or plain `http` to exactly `localhost` or `127.0.0.1`. The token is never logged, and this file is never in an uploaded diff.
 
 ### `.stride.md`
 
@@ -267,7 +267,7 @@ No platform-specific configuration needed — the single `hooks.json` entry hand
 
 ### Environment Variable Caching
 
-After a successful task claim, hook scripts extract task metadata (TASK_ID, TASK_IDENTIFIER, TASK_TITLE, etc.) from the API response and cache them to `.stride-env-cache`. Subsequent hooks can reference these variables in `.stride.md` commands (e.g., `$TASK_IDENTIFIER`). The cache is cleaned up after the `after_review` hook.
+After a successful task claim, hook scripts extract task metadata (TASK_ID, TASK_IDENTIFIER, TASK_TITLE, etc.) from the API response and cache them to `.stride-env-cache`. Subsequent hooks can reference these variables in `.stride.md` commands (e.g., `$TASK_IDENTIFIER`). The file is read as data (v2.58.0+): only the names the plugin writes are taken, each with one complete single-quoted value, and none of it is run. A file that ends inside a quote loads nothing. The cache is cleaned up after the `after_review` hook.
 
 The cache also records `TASK_BASE_REF` — the commit HEAD captured at claim time, which anchors the `after_doing` per-file diff. This base ref is refreshed on **every** detected claim, including when the claim response is too large for the host to keep inline and is persisted to a file: the hook recovers the API JSON from the "Full output saved to: …" notice (validated as an existing regular file and parsed read-only — never sourced or executed), and even when no JSON is recoverable it still rewrites `TASK_BASE_REF` to the current HEAD (preserving the existing `TASK_` identity lines). This guarantees a stale base ref from a previous claim can never make `changed_files` span unrelated commits.
 
@@ -357,7 +357,7 @@ Every request is `POST /api/tasks/<id>/activity` with the heartbeat's headers, h
 - **The failing command line is sent.** `failed_command` is the line as written in `.stride.md` (variables are not expanded), cut to 200 characters at a word boundary. **A command line that holds a secret is sent with it**; the Stride server redacts what it recognises, so keep secrets out of `.stride.md` lines. A command's output, stdout and stderr, is never sent. Without `jq`, bash leaves `failed_command` out.
 - **The skipped steps come from the outcomes file.** The completion request's body is built inside the command, so the hook cannot read it there. `skills/stride-completing-tasks/SKILL.md` writes `workflow_steps` to `.stride/.outcomes-<IDENTIFIER>.json` first and the completion curl reads it with `--slurpfile`; the hook reads the same file (the identifier from `.stride-env-cache`, else the numeric task id), never a symlink. With no file, `complete started` is sent alone.
 - **Which task.** The completion URL must name `$TASK_ID` (or `${TASK_ID}`) or the cached task's literal id; anything else sends no completion step or hook outcome. The claim and complete steps are sent once per claim (`.stride/.step-sent.<task>.<claim>.<step>`), hook attempts are counted in `.stride/.hook-attempt.<task>.<claim>.<hook>.<n>`, and a new claim removes every other claim's files.
-- **What is checked.** `reason_code` on a skipped step is sent only when it is one of the six the server accepts, and `reason` only when it is a string, cut to 200 characters. The hook steps are never sent as skipped.
+- **What is checked.** `reason_code` on a skipped step is sent only when it is one of the six the server accepts, and `reason` only when it is a string. One over 200 characters ends at its last whole word within them, and is left out when none fits. The hook steps are never sent as skipped.
 - **Never in the way.** The foreground posts of one hook run share one 2-second budget, so a slow or unreachable server adds at most 2 seconds, and reporting never changes a hook's exit code or output. Failures, a 404 from an older server included, go to `.stride/heartbeat.log` as fixed fields labelled `step=<name>`.
 - **A lost claim.** A `409` stops reporting for that claim and gives the stop message above once, except on a `before_review` post, which follows a completion and gives no message.
 - **Opting out.** `STRIDE_LIVE_REPORTING=0` (or `false`, `off`, `no`), or a `live_reporting: off` line in `.stride.md`, turns all of it off.

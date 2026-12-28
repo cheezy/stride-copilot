@@ -64,6 +64,8 @@ would have caught it.
    pwsh -File hooks/test-stride-continuous.ps1
    bash hooks/test-stride-stop-gate.sh
    bash hooks/test-continuous-skip.sh
+   bash hooks/test-stride-auth.sh
+   bash hooks/test-stride-state.sh
    ```
 
    and the fleet drift check from the `stride` repository
