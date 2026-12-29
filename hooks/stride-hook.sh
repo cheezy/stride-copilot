@@ -123,7 +123,7 @@ if [ "$_delegate_to_ps1" = "true" ]; then
   # (W3390) The waiting hooks run on PreToolUse and Stop too, where a non-zero
   # exit would deny the tool call or hold the turn: silent, and always 0.
   case "$PHASE" in
-    user-wait | user-wait-end)
+    user-wait | user-wait-end | user-wait-stop)
       [ -f "$PS1_SCRIPT" ] && command -v powershell.exe > /dev/null 2>&1 \
         && powershell.exe -ExecutionPolicy Bypass -File "$PS1_SCRIPT" "$PHASE" "${2:-}" > /dev/null 2>&1
       exit 0
@@ -819,6 +819,7 @@ stride_step_gate() {
   STRIDE_GATE_TID=""
   STRIDE_GATE_CID=""
   [ -f "$STRIDE_MD" ] || return 1
+  stride_dir_ok || return 1
   stride_live_reporting_env_off && return 1
   [ "${STRIDE_ACTIVITY_DOWN:-0}" = "1" ] && return 1
   [ -f "$ENV_CACHE" ] || return 1
@@ -860,11 +861,11 @@ stride_step_post_claim() {
   case "$1:$2" in *[!0-9:]* | :* | *:) return 0 ;; esac
   # (W3280) And the hook outcome attempt files of any other pair, so a new
   # claim counts its attempts from 1 again. (W3378) And its waiting records.
-  for _m in "$_dir"/.step-sent.* "$_dir"/.agent-step.* "$_dir"/.hook-attempt.* "$_dir"/.user-wait*; do
+  for _m in "$_dir"/.step-sent.* "$_dir"/.agent-step.* "$_dir"/.hook-attempt.* "$_dir"/.user-wait* "$_dir"/.turn-wait.*; do
     [ -e "$_m" ] || [ -L "$_m" ] || continue
     case "$_m" in
       "$_dir/.step-sent.$1.$2."* | "$_dir/.agent-step.$1.$2."* | "$_dir/.hook-attempt.$1.$2."*) : ;;
-      "$_dir/.user-wait.$1.$2."* | "$_dir/.user-wait-on.$1.$2" | "$_dir/.user-wait-lock.$1.$2" | "$_dir/.user-wait-refused.$1.$2") : ;;
+      "$_dir/.user-wait.$1.$2."* | "$_dir/.user-wait-on.$1.$2" | "$_dir/.user-wait-lock.$1.$2" | "$_dir/.user-wait-refused.$1.$2" | "$_dir/.turn-wait.$1.$2."*) : ;;
       *) rm -f "$_m" 2>/dev/null ;;
     esac
   done
@@ -1265,12 +1266,20 @@ fi
 # (docs/HOOK_RESEARCH.md says which, and what they cannot show). While a task is
 # claimed the server is told {step: user_wait, state: started, kind} when the
 # first prompt opens and {state: finished} when the last one is answered.
+# (W3408, a port of stride W3405) `user-wait-stop Stop` runs when the main
+# agent's turn ends: with the task still held and nothing it started at work, it
+# waits for the user as well, and the server is told a question 15 seconds later.
 #
 # A hook only changes small files under .stride/ and starts a background
 # worker. T is the task id and C the claim id:
 #   .user-wait.T.C.<agent>   permission or question: that agent has a prompt
 #                            open. <agent> is main or sub-<agent id>. A second
 #                            line holds the time it opened, in seconds.
+#   .user-wait.T.C.turn      the main agent's turn ended: the time, and the Stop
+#                            gate's counter line as it was then
+#   .turn-wait.T.C.<what>    something still works, so an ended turn is no wait:
+#                            helper-<agent id>, shell-<n> and agent-<n> (left in
+#                            the background), or kept (a program left with &)
 #   .user-wait-on.T.C        the kind the server was told; no file, no wait
 #   .user-wait-lock.T.C      held by one worker for one compare and one post
 #   .user-wait-refused.T.C   an older server refused: no more for this claim
@@ -1280,8 +1289,9 @@ fi
 #
 # The event is the hook's own argument, because Copilot's camelCase inputs name
 # none. From the input jq takes only the notification type, whether the tool is
-# ask_user and the agent id, each in either spelling. Without jq the path sends
-# nothing. It never prints: Copilot hands a hook's output to the model.
+# ask_user or left something running, why the turn ended and the agent id, each
+# in either spelling. No part of a command or of its output leaves jq. Without jq
+# the path sends nothing. It never prints: Copilot hands a hook's output to the model.
 
 # The first line of $1, or nothing when it is not a plain file.
 stride_user_wait_read() {
@@ -1290,6 +1300,37 @@ stride_user_wait_read() {
     { IFS= read -r _l < "$1"; } 2>/dev/null || :
   fi
   printf '%s' "${_l%$'\r'}"
+}
+
+# Seconds after the end of a turn before it counts as a wait. The tests shorten it.
+stride_turn_wait_secs() {
+  case "${STRIDE_TURN_WAIT_SECS:-}" in
+    [1-9] | 1[0-5]) printf '%s' "$STRIDE_TURN_WAIT_SECS" ;;
+    *) printf '15' ;;
+  esac
+}
+
+# True when turn record $1 counts: it is old enough, the Stop gate has refused
+# nothing since, and nothing the agent started still works. The gate
+# deletes its line when it permits, or leaves it as it was once it has refused
+# too often, so neither no line nor the same line is a refusal.
+stride_turn_wait_counts() {
+  local _l _at _gate _now _f
+  _l=$(stride_user_wait_read "$1")
+  case "$_l" in [1-9]*' '*) : ;; *) return 1 ;; esac
+  _at=${_l%% *}
+  case "$_at" in *[!0-9]*) return 1 ;; esac
+  [ "${#_at}" -le 12 ] || return 1
+  _now=$(date +%s 2>/dev/null)
+  case "$_now" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$((_now - _at))" -ge "$(stride_turn_wait_secs)" ] || return 1
+  _gate=$(stride_user_wait_read "$PROJECT_DIR/.stride/.stop-gate-blocks")
+  [ -z "$_gate" ] || [ "$_gate" = "${_l#* }" ] || return 1
+  _l=${1##*/.user-wait.}
+  for _f in "$PROJECT_DIR/.stride/.turn-wait.${_l%turn}"*; do
+    if [ -e "$_f" ]; then return 1; fi
+  done
+  return 0
 }
 
 # What the open records under prefix $1 add up to: question when any agent asks
@@ -1301,6 +1342,10 @@ stride_user_wait_kind() {
     _a=${_f#"$1"}
     case "$_a" in
       *.*) continue ;;
+      turn)
+        if stride_turn_wait_counts "$_f"; then _want=question; fi
+        continue
+        ;;
       main | sub-*) : ;;
       *) continue ;;
     esac
@@ -1371,20 +1416,41 @@ stride_user_wait_sync() {
   return 0
 }
 
-# Prints `<type>/<tool>/<agent>` from the hook input on stdin. <type> is the
-# kind a notification reports, or empty for one that waits for nobody. <tool> is
-# question for ask_user, which a PascalCase hook is told as AskUserQuestion,
-# other for any other tool, or empty. <agent> is empty for an agent id outside
-# its charset. \z, not $: jq's $ also matches before a trailing newline.
+# Prints `<type>/<tool>/<left>/<turn>/<agent>` from the hook input on stdin.
+# <type> is the kind a notification reports, shell or agent for one that says
+# such work is over, or empty. <tool> is question for ask_user, which a
+# PascalCase hook is told as AskUserQuestion, other for any other tool, or empty.
+# <left> says what a finished tool call leaves running: shell, agent, kept for a
+# command with a line that ends in &, or empty. Of a shell's result only a line
+# that starts as Copilot's own does counts, such as `<command with shellId: 3 is
+# still running after 30 seconds>`; a command that prints such a line counts too. <turn> is end when the turn ended
+# by itself. <agent> is empty for an agent id outside its charset. \z, not $:
+# jq's $ also matches before a trailing newline.
 stride_user_wait_input() {
   command -v jq > /dev/null 2>&1 || return 0
   jq -r '
     def pick($a; $b): if .[$a] != null then .[$a] else .[$b] end;
+    def fields: (if type == "string" then (fromjson? // {}) else . end) | if type == "object" then . else {} end;
+    def said: (pick("tool_result"; "toolResult") // .tool_response)
+      | (if type == "object" then (.text_result_for_llm // .textResultForLlm // .stdout) else . end)
+      | type == "string" and test("(^|\\n)<(command|shell) [^\\n]{0,120}(still running|(in|to) (the )?background)"; "i");
+    def one_of($l): . as $n | any($l[]; . == $n);
     if type == "object" then
       (pick("notification_type"; "notificationType")
-        | if . == "permission_prompt" then "permission" elif . == "elicitation_dialog" then "question" else "" end)
+        | if . == "permission_prompt" then "permission" elif . == "elicitation_dialog" then "question"
+          elif . == "shell_completed" or . == "shell_detached_completed" then "shell"
+          elif . == "agent_completed" or . == "agent_idle" then "agent" else "" end)
       + "/" + (pick("tool_name"; "toolName")
         | if . == "ask_user" or . == "AskUserQuestion" then "question" elif type == "string" and . != "" then "other" else "" end)
+      + "/" + (pick("tool_name"; "toolName") as $n | (pick("tool_input"; "toolArgs") | fields) as $i
+        | if ($n | one_of(["bash", "Bash", "powershell", "PowerShell"])) then
+            if ($i.command | type == "string" and test("[^&]&[ \\t]*(\\n|$)")) then "kept"
+            elif $i.mode == "async" or $i.detach == true or said then "shell" else "" end
+          elif ($n | one_of(["task", "Task", "agent", "Agent"])) then
+            # Never its result, which is the text a subagent wrote.
+            if $i.mode == "background" or $i.run_in_background == true then "agent" else "" end
+          else "" end)
+      + "/" + (if pick("stop_reason"; "stopReason") == "end_turn" then "end" else "" end)
       + "/" + (pick("agent_id"; "agentId")
         | if . == null then "main"
           elif type == "string" and test("^[A-Za-z0-9_-]{1,64}\\z") then "sub-" + . else "" end)
@@ -1405,42 +1471,40 @@ stride_user_wait_fresh() {
   [ "${#_at}" -le 12 ] && [ "$_at" -le "$_now" ] && [ $((_now - 10#$_at)) -lt 2 ]
 }
 
-# $1 is start or end, $2 the event. Never fails.
+# $1 is start, end or stop, $2 the event. Never fails.
 stride_user_wait_main() {
-  local _d="$PROJECT_DIR/.stride" _ev="${2:-}" _f _any="" _t _c _p _on _in _type _tool _agent _mine _kind="" _gone=""
+  local _d="$PROJECT_DIR/.stride" _ev="${2:-}" _f _t _c _p _h _on _in _type _tool _left _turn _agent _mine _kind="" _gone="" _new="" _at="" _gate=""
   case "$1:$_ev" in
     start:Notification | start:PreToolUse) : ;;
-    end:PreToolUse | end:PostToolUse | end:PostToolUseFailure | end:Stop | end:SubagentStop | end:UserPromptSubmit | end:SessionEnd) : ;;
+    stop:Stop | end:Notification | end:SubagentStart | end:PreToolUse | end:PostToolUse | end:PostToolUseFailure | end:Stop | end:SubagentStop | end:UserPromptSubmit | end:SessionEnd) : ;;
     *) return 0 ;;
   esac
   stride_dir_ok || return 0
-  if [ "$1" = "end" ]; then
-    # Nothing open, the usual case: leave before the input or the cache is read.
-    for _f in "$_d"/.user-wait.* "$_d"/.user-wait-on.*; do
-      if [ -e "$_f" ]; then _any=1; break; fi
-    done
-    [ -n "$_any" ] || return 0
+  if [ "$1" = "stop" ]; then
+    # Before the gate, which runs after this hook and may refuse the stop.
+    _gate=$(stride_user_wait_read "$_d/.stop-gate-blocks")
+    _at=$(date +%s 2>/dev/null)
   fi
   if ! stride_step_gate ""; then
     # The claim ended or reporting is off: forget the wait, send nothing.
-    [ "$1" = "end" ] && rm -f "$_d"/.user-wait.* "$_d"/.user-wait-on.* 2>/dev/null
+    [ "$1" != "start" ] && rm -f "$_d"/.user-wait.* "$_d"/.user-wait-on.* "$_d"/.turn-wait.* 2>/dev/null
     return 0
   fi
   _t=$STRIDE_GATE_TID
   _c=$STRIDE_GATE_CID
   _p="$_d/.user-wait.$_t.$_c."
+  _h="$_d/.turn-wait.$_t.$_c."
   _on="$_d/.user-wait-on.$_t.$_c"
   [ "$1" = "start" ] && [ -e "$_d/.user-wait-refused.$_t.$_c" ] && return 0
   [ -t 0 ] && return 0
   _in=$(stride_user_wait_input)
-  case "$_in" in */*/*) : ;; *) return 0 ;; esac
-  _type=${_in%%/*}; _in=${_in#*/}
-  _tool=${_in%%/*}; _agent=${_in#*/}
+  case "$_in" in */*/*/*/*) : ;; *) return 0 ;; esac
+  IFS=/ read -r _type _tool _left _turn _agent <<< "$_in"
   [ -n "$_agent" ] || return 0
   _mine="$_p$_agent"
   if [ "$1" = "start" ]; then
     case "$_ev:$_tool" in
-      Notification:*) _kind=$_type ;;
+      Notification:*) case "$_type" in permission | question) _kind=$_type ;; esac ;;
       PreToolUse:question) _kind=question ;;
     esac
     [ -n "$_kind" ] || return 0
@@ -1450,6 +1514,42 @@ stride_user_wait_main() {
     ( stride_user_wait_sync "$_t" "$_c" 1 ) < /dev/null > /dev/null 2>&1 &
     return 0
   fi
+  # What works now, for the end of the main agent's turn.
+  case "$_ev:$_agent" in
+    SubagentStart:sub-* | PreToolUse:sub-*)
+      # The built-in general-purpose agent runs neither SubagentStart nor
+      # SubagentStop: its tool calls alone show it, and nothing says it ended.
+      _f="${_h}helper-${_agent#sub-}"
+      [ -e "$_f" ] || { stride_heartbeat_stamp "$_f" 1 && _new=1; }
+      ;;
+    SubagentStop:sub-*) rm -f "${_h}helper-${_agent#sub-}" 2>/dev/null ;;
+    PostToolUse:*)
+      case "$_left" in
+        kept) stride_heartbeat_stamp "${_h}kept" 1 || : ;;
+        shell | agent) stride_heartbeat_stamp "$_h$_left-$$$RANDOM" 1 || : ;;
+      esac
+      ;;
+    Notification:*)
+      # It names no shell and no agent, so one end takes away one of its kind.
+      case "$_type" in
+        shell | agent)
+          for _f in "$_h$_type"-*; do
+            [ -e "$_f" ] && rm -f "$_f" 2>/dev/null
+            break
+          done
+          ;;
+      esac
+      ;;
+    SessionEnd:*) rm -f "$_h"* 2>/dev/null ;;
+  esac
+  # The agent goes on. Copilot resumes it when work in the background is over,
+  # and a new end of its turn starts the wait anew. A prompt of the user and the
+  # end of the session clear every record below.
+  case "$_ev:$_agent:$_type" in
+    PreToolUse:main:* | SubagentStop:* | Notification:*:shell | Notification:*:agent)
+      [ -e "${_p}turn" ] && rm -f "${_p}turn" 2>/dev/null && _gone=1
+      ;;
+  esac
   case "$_ev:$_agent:$_tool" in
     SessionEnd:* | UserPromptSubmit:main:*)
       # A refused helper may end with no event at all, so the user's next prompt
@@ -1459,7 +1559,7 @@ stride_user_wait_main() {
       done
       _mine=""
       ;;
-    SubagentStop:main:*) return 0 ;;
+    Notification:* | SubagentStart:* | SubagentStop:main:*) _mine="" ;;
     Stop:* | SubagentStop:* | UserPromptSubmit:*) : ;;
     # The agent's next tool call; ask_user's own opens a wait instead.
     PreToolUse:*:other) if [ -e "$_mine" ] && stride_user_wait_fresh "$_mine"; then _mine=""; fi ;;
@@ -1470,6 +1570,15 @@ stride_user_wait_main() {
     *) return 0 ;;
   esac
   [ -n "$_mine" ] && [ -e "$_mine" ] && rm -f "$_mine" 2>/dev/null && _gone=1
+  if [ "$1:$_agent:$_turn" = "stop:main:end" ] && [ ! -e "$_d/.user-wait-refused.$_t.$_c" ]; then
+    # One that counts already is the same wait: it keeps its start.
+    if ! stride_turn_wait_counts "${_p}turn" && stride_heartbeat_stamp "${_p}turn" "$_at $_gate"; then
+      # The hook is long gone when this one wakes, and .stride may be a link then.
+      ( trap '' HUP; sleep "$(stride_turn_wait_secs)"; stride_dir_ok && stride_user_wait_sync "$_t" "$_c" 0 ) < /dev/null > /dev/null 2>&1 &
+    fi
+  fi
+  # A helper that shows itself late takes an ended turn's wait back.
+  [ -n "$_new" ] && [ -e "${_p}turn" ] && _gone=1
   # A record went away, or an earlier end got no answer.
   if [ -n "$_gone" ] || { [ -e "$_on" ] && [ -z "$(stride_user_wait_kind "$_p")" ]; }; then
     ( stride_user_wait_sync "$_t" "$_c" 0 ) < /dev/null > /dev/null 2>&1 &
@@ -1486,6 +1595,10 @@ if [ "$PHASE" = "user-wait" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
 fi
 if [ "$PHASE" = "user-wait-end" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
   ( stride_user_wait_main end "${2:-}" ) > /dev/null 2>&1
+  exit 0
+fi
+if [ "$PHASE" = "user-wait-stop" ] && [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  ( stride_user_wait_main stop "${2:-}" ) > /dev/null 2>&1
   exit 0
 fi
 
@@ -3263,7 +3376,8 @@ record_completed_claim() {
   # (W3390) After the marker, so a waiting-signal worker still running is
   # stopped by its gate. No end is sent: completing the task ends the wait.
   rm -f "$PROJECT_DIR/.stride/.user-wait.$_tid.$_cid."* \
-    "$PROJECT_DIR/.stride/.user-wait-on.$_tid.$_cid" 2>/dev/null
+    "$PROJECT_DIR/.stride/.user-wait-on.$_tid.$_cid" \
+    "$PROJECT_DIR/.stride/.turn-wait.$_tid.$_cid."* 2>/dev/null
   return 0
 }
 

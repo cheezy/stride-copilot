@@ -7273,9 +7273,9 @@ $g38Reg = @(foreach ($g38P in $g38Hooks.hooks.PSObject.Properties) {
         foreach ($g38G in $g38P.Value) { foreach ($g38H in $g38G.hooks) {
                 if ($g38H.command -match 'stride-hook\.sh (user-wait.*)$') { "$($g38P.Name)=$($Matches[1])" } } } })
 Assert-Eq "38a: the waiting hooks run for these events, each named in its command" (
-    'Notification=user-wait Notification|PostToolUse=user-wait-end PostToolUse|PostToolUseFailure=user-wait-end PostToolUseFailure|' +
-    'PreToolUse=user-wait PreToolUse|PreToolUse=user-wait-end PreToolUse|SessionEnd=user-wait-end SessionEnd|Stop=user-wait-end Stop|' +
-    'SubagentStop=user-wait-end SubagentStop|UserPromptSubmit=user-wait-end UserPromptSubmit') (($g38Reg | Sort-Object) -join '|')
+    'Notification=user-wait Notification|Notification=user-wait-end Notification|PostToolUse=user-wait-end PostToolUse|PostToolUseFailure=user-wait-end PostToolUseFailure|' +
+    'PreToolUse=user-wait PreToolUse|PreToolUse=user-wait-end PreToolUse|SessionEnd=user-wait-end SessionEnd|Stop=user-wait-stop Stop|' +
+    'SubagentStart=user-wait-end SubagentStart|SubagentStop=user-wait-end SubagentStop|UserPromptSubmit=user-wait-end UserPromptSubmit') (($g38Reg | Sort-Object) -join '|')
 
 function New-G38Project { param([string]$Name) return (New-G34Project "g38$Name" -Claimed) }
 function Invoke-G38Raw {
@@ -7576,6 +7576,107 @@ foreach ($g38T in $g38Bad) {
 $g38Got = ''
 foreach ($g38T in $g38Bad) { $g38Got += (Invoke-G38Raw $g38D 'user-wait-end PreToolUse' $g38T.Replace('"ask_user"', '"Bash"')).Out }
 Assert-Eq "38m: nor does it end a wait" (('0|' * $g38Bad.Count) + '|.user-wait.main|0') "$g38Got|$(Get-G38Files $g38D)|$(Get-G34Quiet)"
+Reset-G34
+
+# 38u (W3408): a turn that ends while a task is held, with one second in place of
+# 15. Bash 56u says what each case is about.
+$env:STRIDE_TURN_WAIT_SECS = '1'
+function Invoke-G38Turn { param([string]$Dir, [string]$Text = '{"hook_event_name":"Stop","stop_reason":"end_turn","last_assistant_message":"G38MESSAGESENTINEL"}') return (Invoke-G38Raw $Dir 'user-wait-stop Stop' $Text) }
+function Invoke-G38Done { param([string]$Dir, [string]$Tool, [hashtable]$In, [string]$Result = '') return (Invoke-G38Raw $Dir 'user-wait-end PostToolUse' (@{ tool_name = $Tool; tool_input = $In; tool_result = @{ result_type = 'success'; text_result_for_llm = $Result } } | ConvertTo-Json -Compress)) }
+function Invoke-G38Note { param([string]$Dir, [string]$Type) return (Invoke-G38Raw $Dir 'user-wait-end Notification' (Get-G38Input 'Notification' '' '' $Type)) }
+function Wait-G38None { param([string]$Dir) Start-Sleep -Milliseconds 3500; return "$(Get-G38Seen)|$(Get-G38Files $Dir)" }
+function Get-G38Works { param([string]$Dir) return (@([IO.Directory]::GetFiles((Join-Path $Dir '.stride'), '.turn-wait.4242.777.*') | ForEach-Object { ([IO.Path]::GetFileName($_)) -creplace '^\.turn-wait\.4242\.777\.', '' -creplace '^(shell|agent)-.*', '$1' } | Sort-Object) -join ' ') }
+$g38Q = 'started:question'
+Reset-G34
+$g38D = New-G38Project 'u1'
+$g38R = Invoke-G38Turn $g38D
+Assert-Eq "38u: copilot_turn_end_starts_question_wait, silently" "0||$g38Q" "$($g38R.Out)|$(Wait-G38 1)"
+Assert-Eq "38u: copilot_turn_end_starts_question_wait (the body)" ('{"claim_id":777,"events":[{"step":"user_wait","state":"started","kind":"question"}],' + $g34Client + '}') ([string](Get-G34Last).body)
+Assert-Eq "38u: the record holds a time and the gate's line alone" 'True' ([string]([IO.File]::ReadAllText((Join-Path $g38D '.stride/.user-wait.4242.777.turn')) -cmatch '^[0-9]+ \n\z'))
+# Three seconds now: a record written anew would end the wait before it counts.
+Start-Sleep -Seconds 1; $env:STRIDE_TURN_WAIT_SECS = '3'; $null = Invoke-G38Turn $g38D; $env:STRIDE_TURN_WAIT_SECS = '1'
+Assert-Eq "38u: a second end of the turn is the same wait" $g38Q (Wait-G38 1)
+$g38R = Invoke-G38End $g38D 'UserPromptSubmit'
+Assert-Eq "38u: copilot_next_prompt_ends_turn_wait" "0||$g38Q finished|" "$($g38R.Out)|$(Wait-G38 2)|$(Get-G38Files $g38D)"
+foreach ($g38X in @('PreToolUse', 'SessionEnd', 'SubagentStop', 'shell_completed')) {
+    Reset-G34
+    $g38D = New-G38Project "u2$g38X"
+    $null = Invoke-G38Turn $g38D
+    if ($g38X -ceq 'shell_completed') { $null = Invoke-G38Note $g38D $g38X } else { $null = Invoke-G38End $g38D $g38X }
+    Assert-Eq "38u: an agent that goes on within the time sends nothing ($g38X)" '|' (Wait-G38None $g38D)
+}
+$g38D = New-G38Project 'u3'
+$null = Invoke-G38End $g38D 'SubagentStart' 'h1'; $null = Invoke-G38End $g38D 'PreToolUse' 'h2'; $null = Invoke-G38End $g38D 'SubagentStop' 'h1'
+$g38Got = Get-G38Works $g38D
+$null = Invoke-G38Turn $g38D
+Assert-Eq "38u: copilot_turn_end_with_running_work_sends_nothing (a subagent)" 'helper-h2||.user-wait.turn' "$g38Got|$(Wait-G38None $g38D)"
+$null = Invoke-G38End $g38D 'SubagentStop' 'h2'; $null = Invoke-G38Turn $g38D
+Assert-Eq "38u: copilot_turn_end_with_running_work_sends_nothing (until it stops)" $g38Q (Wait-G38 1)
+$null = Invoke-G38End $g38D 'PreToolUse' 'h3'
+Assert-Eq "38u: a subagent that shows itself only now ends the wait" "$g38Q finished" (Wait-G38 2)
+Reset-G34
+$g38Got = foreach ($g38X in @(@('bash', @{ mode = 'async' }, ''), @('Bash', @{ detach = $true }, ''), @('powershell', @{ command = 'x' }, '<command with shellId: 3 is still running after 30 seconds>'),
+        @('task', @{ mode = 'background' }, ''), @('Task', @{ prompt = 'x' }, '<command started in background>'), @('bash', @{ command = "npm run dev &`necho ok" }, ''), @('bash', @{ command = 'a && b 2>&1' }, 'done'), @('create', @{ mode = 'async' }, '<command is still running>'), @('bash', @{ command = 'x' }, 'the service is still running in the background'))) {
+    $g38D = New-G38Project "u4$([guid]::NewGuid().ToString('N'))"
+    (Invoke-G38Done $g38D $g38X[0] $g38X[1] $g38X[2]).Out + (Get-G38Works $g38D)
+}
+Assert-Eq "38u: copilot_turn_end_with_running_work_sends_nothing (what a tool call leaves running)" '0|shell 0|shell 0|shell 0|agent 0| 0|kept 0| 0| 0|' ($g38Got -join ' ')
+$g38D = New-G38Project 'u5'
+$null = Invoke-G38Raw $g38D 'user-wait-end PostToolUse' '{"toolName":"bash","toolArgs":"{\"mode\":\"async\"}"}'; $null = Invoke-G38Done $g38D 'bash' @{ mode = 'async' }
+$null = Invoke-G38Note $g38D 'agent_completed'; $null = Invoke-G38Note $g38D 'shell_completed'; $null = Invoke-G38Turn $g38D
+$g38Got = "$(Get-G38Works $g38D) $(Wait-G38None $g38D)"
+$null = Invoke-G38Note $g38D 'shell_detached_completed'; $null = Invoke-G38Turn $g38D
+Assert-Eq "38u: copilot_turn_end_with_running_work_sends_nothing (two commands, until both are over)" "shell |.user-wait.turn $g38Q" "$g38Got $(Wait-G38 1)"
+$null = Invoke-G38Done $g38D 'bash' @{ mode = 'async' }; $null = Invoke-G38End $g38D 'SessionEnd'
+Assert-Eq "38u: the end of the session forgets what ran" '' (Get-G38Works $g38D)
+$null = Wait-G38 2
+Reset-G34
+$g38D = New-G38Project 'u6'
+$null = Invoke-G38Turn $g38D
+[IO.File]::WriteAllText((Join-Path $g38D '.stride/.stop-gate-blocks'), "s38 1`n")
+Assert-Eq "38u: copilot_refused_stop_sends_nothing" '|.user-wait.turn' (Wait-G38None $g38D)
+$null = Invoke-G38Turn $g38D
+Assert-Eq "38u: the next end of the turn, which passes, counts" $g38Q (Wait-G38 1)
+Reset-G34
+$g38D = New-G38Project 'u7'; Remove-Item -Force (Join-Path $g38D '.stride-env-cache')
+$g38R = Invoke-G38Turn $g38D
+Assert-Eq "38u: copilot_turn_end_without_claim_sends_nothing" '0|||' "$($g38R.Out)|$(Wait-G38None $g38D)"
+$g38D = New-G38Project 'u8'; [IO.File]::WriteAllText((Join-Path $g38D '.stride.md'), "live_reporting: off`n")
+$g38E = New-G38Project 'u9'; [IO.File]::WriteAllText((Join-Path $g38E '.stride/.user-wait-refused.4242.777'), "1`n")
+$null = Invoke-G38Turn $g38D; $null = Invoke-G38Turn $g38E
+Assert-Eq "38u: copilot_turn_end_when_off_or_refused_sends_nothing" '| |.user-wait-refused' "$(Wait-G38None $g38D) $(Wait-G38None $g38E)"
+$g38D = New-G38Project 'u10'
+$null = Invoke-G38Turn $g38D; $null = Wait-G38 1; $null = Invoke-G38Ask $g38D; $null = Wait-G38 1; $null = Invoke-G38End $g38D 'UserPromptSubmit'
+Assert-Eq "38u: copilot_turn_wait_and_prompt_are_one_wait" "$g38Q finished|" "$(Wait-G38 2)|$(Get-G38Files $g38D)"
+Reset-G34
+$g38D = New-G38Project 'u11'
+$g38Got = foreach ($g38T in @('', 'not json', '[1]', '{}', '{"stop_reason":7}', '{"stop_reason":"end_turn\n"}', '{"stop_reason":"error"}', '{"stop_reason":"end_turn","agent_id":"h1"}')) { (Invoke-G38Turn $g38D $g38T).Out }
+Assert-Eq "38u: copilot_malformed_turn_end_input_sends_nothing" '0|0|0|0|0|0|0|0||' "$($g38Got -join '')$(Wait-G38None $g38D)"
+$g38D = New-G38Project 'u12'
+$null = Invoke-G38Done $g38D 'bash' @{ mode = 'async' }; $null = Invoke-G38Turn $g38D; $null = Invoke-G38Raw $g38D 'post' $g38In
+$g38Got = "$(Get-G38Works $g38D)$(Wait-G38None $g38D)"
+$g38D = New-G38Project 'u13'
+$null = Invoke-G38Turn $g38D; $null = Invoke-G38Raw $g38D 'post' $g38In
+$g38Got += " $(Wait-G38None $g38D)"
+$g38D = New-G38Project 'u14'
+$null = Invoke-G38Done $g38D 'bash' @{ mode = 'async' }; $null = Invoke-G38Turn $g38D; Remove-Item -Force (Join-Path $g38D '.stride-env-cache'); $null = Invoke-G38End $g38D
+$g38Got += " $(Wait-G38None $g38D)$(Get-G38Works $g38D)"
+$g38D = New-G38Project 'u15'
+$null = Invoke-G38Done $g38D 'bash' @{ mode = 'async' }; $null = Invoke-G34Claim $g38D ($g34Resp.Replace('777', '778'))
+$g38Got += " $(Get-G38Works $g38D)"
+Assert-Eq "38u: copilot_claim_end_clears_pending_turn_wait (completed, completed with nothing running, released, claimed again)" '| | | ' $g38Got
+$null = Wait-G34 1
+$g38D = New-G38Project 'u16'
+$env:STRIDE_TURN_WAIT_SECS = '3'
+$null = Invoke-G38Turn $g38D
+Start-Sleep -Milliseconds 1500  # The worker sleeps by now.
+Rename-Item -LiteralPath (Join-Path $g38D '.stride') 'other'
+$null = New-Item -ItemType SymbolicLink -Path (Join-Path $g38D '.stride') -Target (Join-Path $g38D 'other')
+# A worker that went on there would take this lock over after 5 seconds.
+[IO.File]::WriteAllText((Join-Path $g38D 'other/.user-wait-lock.4242.777'), "dead.1`n")
+Reset-G34; Start-Sleep -Seconds 10
+Assert-Eq "38u: a folder that became a link while the start waited is not used" 'True|' "$(Test-Path -LiteralPath (Join-Path $g38D 'other/.user-wait-lock.4242.777'))|$(Get-G38Seen)"
+Remove-Item Env:STRIDE_TURN_WAIT_SECS
 Reset-G34
 
 Stop-Job $g34Job -ErrorAction SilentlyContinue

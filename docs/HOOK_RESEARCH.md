@@ -244,6 +244,10 @@ executable; the `.ps1` is not separately registered; and the pre-existing
 > still the gate, as described here; the second runs the waiting signal's
 > `user-wait-end Stop`, with a 5-second timeout, prints nothing and never holds
 > the turn. Test 22n asserts both.
+>
+> **CHANGED (2026-12-29, W3408).** The waiting signal's entry is now
+> `user-wait-stop Stop` and comes first, so that it notes the gate's counter before
+> the gate runs. The gate is the second entry. Test 22n asserts the order.
 
 **Verified (documentary).** `Stop` is a documented event alias, and the
 `decision`/`reason` contract, the exit-2 semantics, the 8-block cap and
@@ -522,13 +526,15 @@ from two published sources, both read on 2026-12-26:
 | `Notification` | `notification_type` is `permission_prompt` | `permission` |
 | `Notification` | `notification_type` is `elicitation_dialog` | `question` |
 | `PreToolUse` | the tool is `ask_user` / `AskUserQuestion` | `question` |
+| `Stop` | the main agent's turn ended by itself, 15 seconds ago (W3408, below) | `question` |
 
 `permissionRequest` is not used. It runs before the rules decide, so it also
 runs for requests nobody is asked about, and exit 2 there denies the request.
 `Notification` is asynchronous and cannot hold the session up.
 
 The other notification types (`agent_idle`, `agent_completed`,
-`shell_completed`, `shell_detached_completed`) start nothing, and the script
+`shell_completed`, `shell_detached_completed`) start nothing; since W3408 they say
+that work in the background is over. The script
 checks the type itself, in case a host ignores the matcher. A question that both
 hooks report writes the same record, so it is one start.
 
@@ -558,9 +564,10 @@ hooks report writes the same record, so it is one start.
   leave its wait open.
 
 **The event name is an argument** of each command in `hooks/hooks.json`, not a
-field read from the input, because a camelCase input names no event. The three
-fields that are read are accepted as `notification_type`, `tool_name` and
-`agent_id` and as `notificationType`, `toolName` and `agentId`.
+field read from the input, because a camelCase input names no event. The
+fields that are read are accepted as `notification_type`, `tool_name`,
+`stop_reason` and `agent_id` and as `notificationType`, `toolName`, `stopReason`
+and `agentId`.
 
 ### What stays undetected
 
@@ -585,8 +592,48 @@ fields that are read are accepted as `notification_type`, `tool_name` and
 - **An `ask_user` call that nobody answers.** Autopilot answers it by itself
   (1.0.64). The wait is not reported when the result comes within a second, and
   otherwise lasts until it comes.
-- **A question written as plain text**, and anything in the cloud agent, which
-  has no `Notification` hook.
+- **Anything in the cloud agent**, which has no `Notification` hook.
+
+### The end of a turn (W3408)
+
+A question written as plain text ends the turn, and only the user can start the
+agent again, so `Stop` starts a wait too, with the kind `question`. The hook
+does not read the agent's last message: the wait depends on the event alone.
+
+- **The order of the two `Stop` hooks.** The reference says the hooks of one
+  event run in order. `user-wait-stop` is therefore registered before the Stop
+  gate: it notes the gate's counter line, the gate counts up when it refuses, and
+  15 seconds later a background worker sends nothing when the line has changed.
+- **Which stop.** Only one with `stop_reason` (or `stopReason`) `end_turn` and no
+  agent id. One without the field starts nothing.
+- **Work that still runs.** The reference documents no field in `Stop` for it,
+  so the hooks keep markers, and a turn that ends with any of them is no wait:
+  - a subagent, from `SubagentStart` or its first tool call to its
+    `SubagentStop`. The built-in general-purpose agent runs neither of those two
+    events, so once a tool call has shown it, it counts as working until the
+    session or the claim ends;
+  - a task tool's agent in the background, until `agent_completed` or
+    `agent_idle`;
+  - a shell command left in the background, until `shell_completed` or
+    `shell_detached_completed`. The notifications name no command and no agent,
+    so each takes away one marker of its kind;
+  - a command with a line that ends in `&`, until the session or the claim ends.
+- **What says that a tool call left something running is not documented.** The
+  reference gives a tool's arguments no shape. The hooks look for `mode: "async"`
+  or `detach: true` at the shell tool, `mode: "background"` or
+  `run_in_background: true` at the task tool, and for a line of the shell tool's
+  result such as `<command with shellId: 3 is still running after 30 seconds>`.
+  The same words elsewhere in the output do not count, but a command that prints
+  a line starting that way is taken as running. A task tool's result, which a subagent wrote, is not looked at. When Copilot uses other words, such work is not
+  seen and the wait shows while it runs.
+- **What ends it.** The user's next prompt, the main agent's next tool call and
+  `SessionEnd`. So do `SubagentStop` and the four notifications above: the
+  changelog says that Copilot resumes a session waiting on such work, so its next
+  `Stop` starts the 15 seconds anew.
+- **Not seen:** a general-purpose agent that has made no tool call yet and was
+  not started in the background, a program left behind with `& disown`, work
+  started before the current claim, and whether the last message asked anything. A shell command that the user stopped
+  may report no end and then counts as running.
 
 **Re-measure** when a Copilot CLI can be run, in a throwaway project with a test
 board and no real credentials. Record `copilot --version`, then:
@@ -597,7 +644,9 @@ board and no real credentials. Record `copilot --version`, then:
 2. Ask for a command that needs permission and say yes, then no, then press Esc.
    Note which events follow each, and how long after the prompt.
 3. Allow a command by a rule and confirm no `permission_prompt` arrives.
-4. Have the agent call `ask_user`, and note whether `elicitation_dialog` arrives
+4. Start a shell command and an agent in the background and let the turn end.
+   Write down only the option names and the first words of the two results, and
+   which events follow the `Stop`. Then have the agent call `ask_user`, and note whether `elicitation_dialog` arrives
    as well and which tool name the hooks are told.
 5. Have a subagent ask for permission, and note whether the notification names
    it.

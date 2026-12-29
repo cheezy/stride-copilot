@@ -214,6 +214,9 @@ life() {
   agent_step "$1" started
   agent_step "$1" finished
   permission "$1"
+  run "$1" stride-hook "user-wait-end SubagentStart" '{"session_id":"s1","agent_id":"h1"}'
+  run "$1" stride-hook "user-wait-end PostToolUse" '{"session_id":"s1","tool_name":"bash","tool_input":{"command":"x &"}}'
+  run "$1" stride-hook "user-wait-stop Stop" '{"session_id":"s1","stop_reason":"end_turn"}'
   run "$1" stride-continuous "on command" ""
   run "$1" stride-skip-list "add W7 failed" ""
   run "$1" stride-wait ready ""
@@ -238,6 +241,7 @@ DIR_STATE=".last-api-response.json .loop-state.json .task-W42.json .outcomes-W42
   .stop-gate-blocks .orchestrator_active .continuous-mode .continuous-stop
   .session-skip .agent-step.42.7.explorer._ .step-sent.42.7.claim
   .hook-attempt.42.7.after_doing.1 .user-wait.42.7.main .user-wait-on.42.7 .user-wait-lock.42.7
+  .user-wait.42.7.turn .turn-wait.42.7.helper-h1 .turn-wait.42.7.kept
   .heartbeat-child.out .heartbeat-child.err .step-child.out .step-child.err"
 
 # plant <file|missing|folder>: a link to a victim of that kind for every state
@@ -352,7 +356,7 @@ for R in $RUNNERS; do
   T="[$R] a .stride folder that is a link stops the hook's writes"
   new_project
   mkdir -p "$ROOT/elsewhere"
-  for f in .loop-state.json .user-wait.42.7.main .user-wait-on.42.7 \
+  for f in .loop-state.json .user-wait.42.7.main .user-wait-on.42.7 .user-wait.42.7.turn .turn-wait.42.7.kept \
     .step-sent.1.1.claim .heartbeat-notice .session-skip .continuous-mode .stop-gate-blocks heartbeat.log \
     .agent-step.42.7.explorer._; do
     echo SENTINEL > "$ROOT/elsewhere/$f"
@@ -477,9 +481,9 @@ for R in $RUNNERS; do
   T="[$R] a project with no .stride_auth.md and no .stride folder sends nothing and prints nothing"
   new_project; rm "$P/.stride_auth.md" "$P/.stride.md"
   said=""
-  for phase in heartbeat heartbeat-post "step explorer started" "step explorer finished" "user-wait Notification" "user-wait-end Stop"; do run "$R" stride-hook "$phase" '{"session_id":"s1"}'; said="$said$RC$OUT$ERR"; done
+  for phase in heartbeat heartbeat-post "step explorer started" "step explorer finished" "user-wait Notification" "user-wait-end Stop" "user-wait-stop Stop"; do run "$R" stride-hook "$phase" '{"session_id":"s1"}'; said="$said$RC$OUT$ERR"; done
   for phase in pre post; do run "$R" stride-hook "$phase" '{"session_id":"s1","tool_input":{"command":"ls"}}'; said="$said$RC$OUT$ERR"; done
-  assert_eq "$T" "00000000||no" "$said|$(requests)|$([ -e "$P/.stride" ] && echo yes || echo no)"
+  assert_eq "$T" "000000000||no" "$said|$(requests)|$([ -e "$P/.stride" ] && echo yes || echo no)"
 
   T="[$R] a full claim and completion sends every report as before"
   new_project; payload; claim "$R"

@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **A turn that ends while the agent holds a task shows Waiting for you** (W3408, a port of stride W3405). A question written as plain text started no wait, since only a prompt, a dialog and `ask_user` did. Now `Stop` starts one too, with `{"step":"user_wait","state":"started","kind":"question"}`, 15 seconds after the turn ended, whatever the agent's last message says; the hook never reads that message. Your next prompt, the main agent's next tool call and the end of the session end it, and with an open prompt it is one wait.
+- **What sends nothing.** A stop that the Stop gate refuses, an agent that goes on within the 15 seconds, a turn that did not end by itself, and a turn that ends while a subagent, an agent in the background or a shell command left in the background still works. Copilot's `Stop` does not list such work, so the hooks note it themselves, from `SubagentStart`, `SubagentStop`, each subagent's tool calls, the result of the shell and task tools, and the notifications that say it is over.
+- **What Copilot cannot tell** is in the README's "The waiting signal" and in `docs/HOOK_RESEARCH.md`: an agent that ends with a report shows as waiting too, and the built-in general-purpose agent, which reports no end, hides the wait until the claim or the session ends. Copilot CLI was not installed, so none of this was tried in a running session.
+
+### Changed
+
+- `hooks/hooks.json`: the first `Stop` entry is now `stride-hook.sh user-wait-stop Stop`, before the Stop gate, in place of the second entry `user-wait-end Stop`. `SubagentStart`, a second `Notification` entry and the shell and task tools' `PostToolUse` are new. All of them print nothing and exit 0.
+- The ending events read the claim and their input on every run now, not only while a wait is open.
+- The bash hook sends no live report while `.stride` is a link, as stride's does, also not one that was already waiting to go out.
+
 ## [2.58.0] - 2026-12-28
 
 **To update from 2.57.0:** run `copilot plugin update stride-copilot`, then start a new Copilot CLI session.
